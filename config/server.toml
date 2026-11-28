@@ -13,3 +13,8 @@ cert = "stunnel_cert.pem"
 otel = { endpoint = "http://10.0.0.36:4318", service_name = "stunnel-server", export_interval_secs = 15 }
 # otel = { endpoint = "http://10.0.0.36:4318", service_name = "stunnel-server",
 #          instance_id = "10.0.0.36", export_interval_secs = 15 }
+
+# optional read-only HTTP admin endpoint (GET /meta, GET /status).
+# Disabled when omitted or empty.
+# [admin]
+# listen = "127.0.0.1:9091"

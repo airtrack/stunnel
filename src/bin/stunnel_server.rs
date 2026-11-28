@@ -1,9 +1,13 @@
+use std::process::ExitCode;
+
 use clap::Parser;
 use log::{error, info};
 use quinn::Connection;
 use stunnel::{
+    admin::{self, AdminState, ServerReverseTracker},
+    build_info,
     config::{self, QuicBackend, ServerConfig},
-    metrics::{TRANSPORT_ACTIVE_CONNECTIONS, TRANSPORT_CONNECTION_DURATION, TRANSPORT_CONNECTIONS},
+    metrics::{Transport, record_transport_error, track_transport_connection},
     print_version, quic,
     telemetry::Telemetry,
     tlstcp,
@@ -23,34 +27,30 @@ async fn tlstcp_server(config: ServerConfig) -> std::io::Result<()> {
         let accepting = acceptor.accept().await?;
 
         tokio::spawn(async move {
-            if let Ok(conn) = accepting.accept().await {
-                let active = metrics::gauge!(TRANSPORT_ACTIVE_CONNECTIONS, "transport" => "tlstcp");
-                active.increment(1.0);
-                metrics::counter!(
-                    TRANSPORT_CONNECTIONS,
-                    "transport" => "tlstcp",
-                    "outcome" => "ok",
-                )
-                .increment(1);
-                let started = std::time::Instant::now();
+            match accepting.accept().await {
+                Ok(conn) => {
+                    let _guard = track_transport_connection(Transport::TlsTcp);
 
-                let (mut reader, mut writer) = tlstcp::split(conn);
-                handle_forward_tunnel(&mut writer, &mut reader)
-                    .await
-                    .inspect_err(|error| {
-                        error!("handle tlstcp stream error: {error}");
-                    })
-                    .ok();
-
-                active.decrement(1.0);
-                metrics::histogram!(TRANSPORT_CONNECTION_DURATION, "transport" => "tlstcp")
-                    .record(started.elapsed().as_secs_f64());
+                    let (mut reader, mut writer) = tlstcp::split(conn);
+                    handle_forward_tunnel(&mut writer, &mut reader)
+                        .await
+                        .inspect_err(|error| {
+                            error!("handle tlstcp stream error: {error}");
+                        })
+                        .ok();
+                }
+                Err(_) => {
+                    record_transport_error(Transport::TlsTcp);
+                }
             }
         });
     }
 }
 
-async fn quinn_server(config: ServerConfig) -> std::io::Result<()> {
+async fn quinn_server(
+    config: ServerConfig,
+    reverse_tracker: ServerReverseTracker,
+) -> std::io::Result<()> {
     let quic_config = quic::Config {
         addr: config.listen,
         cert: config.cert,
@@ -64,35 +64,39 @@ async fn quinn_server(config: ServerConfig) -> std::io::Result<()> {
             .accept()
             .await
             .ok_or(std::io::Error::other("endpoint closed"))?;
+        let reverse_tracker = reverse_tracker.clone();
 
         tokio::spawn(async move {
-            if let Ok(conn) = incoming.await {
-                let active = metrics::gauge!(TRANSPORT_ACTIVE_CONNECTIONS, "transport" => "quic");
-                active.increment(1.0);
-                metrics::counter!(TRANSPORT_CONNECTIONS, "transport" => "quic", "outcome" => "ok")
-                    .increment(1);
-                let started = std::time::Instant::now();
+            match incoming.await {
+                Ok(conn) => {
+                    let _guard = track_transport_connection(Transport::Quinn);
 
-                handle_quinn_conn(conn)
-                    .await
-                    .inspect_err(|error| {
-                        error!("handle quic conn error: {error}");
-                    })
-                    .ok();
-
-                active.decrement(1.0);
-                metrics::histogram!(TRANSPORT_CONNECTION_DURATION, "transport" => "quic")
-                    .record(started.elapsed().as_secs_f64());
+                    handle_quinn_conn(conn, reverse_tracker)
+                        .await
+                        .inspect_err(|error| {
+                            error!("handle quic conn error: {error}");
+                        })
+                        .ok();
+                }
+                Err(_) => {
+                    record_transport_error(Transport::Quinn);
+                }
             }
         });
     }
 }
 
-async fn handle_quinn_conn(conn: Connection) -> std::io::Result<()> {
-    handle_all_kinds_tunnels(conn.clone(), conn).await
+async fn handle_quinn_conn(
+    conn: Connection,
+    reverse_tracker: ServerReverseTracker,
+) -> std::io::Result<()> {
+    handle_all_kinds_tunnels(conn.clone(), conn, reverse_tracker).await
 }
 
-async fn s2n_server(config: ServerConfig) -> std::io::Result<()> {
+async fn s2n_server(
+    config: ServerConfig,
+    reverse_tracker: ServerReverseTracker,
+) -> std::io::Result<()> {
     let quic_config = quic::Config {
         addr: config.listen,
         cert: config.cert,
@@ -106,35 +110,27 @@ async fn s2n_server(config: ServerConfig) -> std::io::Result<()> {
             .accept()
             .await
             .ok_or(std::io::Error::other("endpoint closed"))?;
+        let reverse_tracker = reverse_tracker.clone();
 
         tokio::spawn(async move {
-            let active = metrics::gauge!(TRANSPORT_ACTIVE_CONNECTIONS, "transport" => "s2n-quic");
-            active.increment(1.0);
-            metrics::counter!(
-                TRANSPORT_CONNECTIONS,
-                "transport" => "s2n-quic",
-                "outcome" => "ok",
-            )
-            .increment(1);
-            let started = std::time::Instant::now();
+            let _guard = track_transport_connection(Transport::S2nQuic);
 
-            handle_s2n_conn(conn)
+            handle_s2n_conn(conn, reverse_tracker)
                 .await
                 .inspect_err(|error| {
                     error!("handle quic conn error: {error}");
                 })
                 .ok();
-
-            active.decrement(1.0);
-            metrics::histogram!(TRANSPORT_CONNECTION_DURATION, "transport" => "s2n-quic")
-                .record(started.elapsed().as_secs_f64());
         });
     }
 }
 
-async fn handle_s2n_conn(conn: s2n_quic::Connection) -> std::io::Result<()> {
+async fn handle_s2n_conn(
+    conn: s2n_quic::Connection,
+    reverse_tracker: ServerReverseTracker,
+) -> std::io::Result<()> {
     let (conn, acceptor) = conn.split();
-    handle_all_kinds_tunnels(conn, acceptor).await
+    handle_all_kinds_tunnels(conn, acceptor, reverse_tracker).await
 }
 
 #[derive(Parser)]
@@ -153,11 +149,11 @@ struct Args {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> ExitCode {
     let args = Args::parse();
     if args.version {
         print_version("stunnel_server");
-        return;
+        return ExitCode::SUCCESS;
     }
 
     env_logger::builder()
@@ -171,33 +167,53 @@ async fn main() {
     let config = match config::load_server(config_path) {
         Ok(config) => config,
         Err(error) => {
-            eprintln!("failed to load server config: {error}");
-            return;
+            error!("failed to load server config: {error}");
+            return ExitCode::FAILURE;
         }
     };
 
-    let _telemetry = match Telemetry::init(&config.otel, &version("stunnel_server")) {
+    let server_version = version("stunnel_server");
+    let telemetry = match Telemetry::init(&config.otel, &server_version) {
         Ok(telemetry) => telemetry,
         Err(error) => {
-            eprintln!("failed to start metrics: {error}");
-            return;
+            error!("failed to start metrics: {error}");
+            return ExitCode::FAILURE;
         }
     };
 
+    let reverse_tracker = match config.admin.listen {
+        Some(admin_addr) => {
+            let reverse = ServerReverseTracker::new();
+            let state = AdminState::server(
+                &config,
+                server_version,
+                build_info(),
+                telemetry.meta().clone(),
+                reverse.clone(),
+            );
+            if let Err(error) = admin::start(admin_addr, state).await {
+                error!("failed to bind admin listener {admin_addr}: {error}");
+                return ExitCode::FAILURE;
+            }
+            reverse
+        }
+        None => ServerReverseTracker::disabled(),
+    };
+
+    let t = tlstcp_server(config.clone());
     let result = match config.quic.server_type {
         QuicBackend::S2nQuic => {
-            let t = tlstcp_server(config.clone());
-            let q = s2n_server(config);
-            futures::try_join!(t, q).map(|_| ())
+            futures::try_join!(t, s2n_server(config, reverse_tracker)).map(|_| ())
         }
         QuicBackend::Quinn => {
-            let t = tlstcp_server(config.clone());
-            let q = quinn_server(config);
-            futures::try_join!(t, q).map(|_| ())
+            futures::try_join!(t, quinn_server(config, reverse_tracker)).map(|_| ())
         }
     };
 
     if let Err(error) = result {
-        eprintln!("stunnel server error: {error}");
+        error!("stunnel server error: {error}");
+        return ExitCode::FAILURE;
     }
+
+    ExitCode::SUCCESS
 }

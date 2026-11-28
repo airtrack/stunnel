@@ -29,7 +29,7 @@ use opentelemetry::metrics::MeterProvider as _;
 use opentelemetry_otlp::{Protocol, WithExportConfig, WithHttpConfig};
 use opentelemetry_sdk::Resource;
 use opentelemetry_sdk::metrics::{PeriodicReader, SdkMeterProvider, Temporality};
-use serde::{Deserialize, Deserializer};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::metrics::{describe_metrics, histogram_bounds};
 
@@ -135,32 +135,68 @@ impl OtelConfig {
 
 /// Transport for the OTLP exporter. The default matches `opentelemetry-otlp`'s
 /// own default, so an untouched config uses the standard wire format.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub enum OtelProtocol {
     #[default]
+    #[serde(rename = "http-proto")]
     HttpProto,
+    #[serde(rename = "http-json")]
     HttpJson,
 }
 
-/// Telemetry is installed and running. Holds the meter provider so it outlives
-/// [`Telemetry::init`]: dropping an SDK provider shuts its reader down, and the
-/// `metrics` recorder keeps only a meter handle, not the provider behind it.
+/// Sanitized OTel configuration and effective runtime identity exposed by `/meta`.
+/// Never includes request headers so auth tokens stay out of read-only endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct OtelMeta {
+    pub enabled: bool,
+    pub endpoint: Option<String>,
+    pub protocol: OtelProtocol,
+    pub service_name: String,
+    pub instance_id: Option<String>,
+    pub export_interval_secs: u64,
+}
+
+impl OtelMeta {
+    pub fn disabled(config: &OtelConfig) -> Self {
+        Self {
+            enabled: false,
+            endpoint: None,
+            protocol: config.protocol,
+            service_name: config.service_name.clone(),
+            instance_id: config
+                .instance_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            export_interval_secs: config.export_interval_secs.max(1),
+        }
+    }
+}
+
+/// Telemetry state for the process. Holds the meter provider when enabled so it
+/// outlives [`Telemetry::init`]: dropping an SDK provider shuts its reader down,
+/// and the `metrics` recorder keeps only a meter handle, not the provider behind it.
 pub struct Telemetry {
-    /// Never read: held so the periodic reader keeps exporting.
-    _meter: SdkMeterProvider,
+    /// Never read: held so the periodic reader keeps exporting when enabled.
+    _meter: Option<SdkMeterProvider>,
+    meta: OtelMeta,
 }
 
 impl Telemetry {
     /// Build the provider, install the recorder and describe the metric
-    /// names. Returns `None` when no endpoint is configured: the process then
-    /// runs on the facade's no-op recorder.
+    /// names. When no endpoint is configured, no exporter machinery is started
+    /// and the process runs on the `metrics` facade's no-op recorder.
     ///
     /// `version` is recorded as the `service.version` resource attribute and is
     /// a parameter so this module does not depend on the build metadata.
-    pub fn init(config: &OtelConfig, version: &str) -> io::Result<Option<Self>> {
+    pub fn init(config: &OtelConfig, version: &str) -> io::Result<Self> {
         let Some(endpoint) = config.resolved_endpoint() else {
             info!("OTel metrics: off");
-            return Ok(None);
+            return Ok(Self {
+                _meter: None,
+                meta: OtelMeta::disabled(config),
+            });
         };
         let url = signal_url(&endpoint, &config.metrics_path);
         let interval = config.export_interval_secs.max(1);
@@ -201,11 +237,40 @@ impl Telemetry {
         metrics::set_global_recorder(recorder).map_err(io::Error::other)?;
         describe_metrics();
 
+        let sanitized_url = sanitize_url(&url);
         info!(
             "OTel metrics: {} (service {}, instance {}, every {}s)",
-            url, config.service_name, instance_id, interval
+            sanitized_url, config.service_name, instance_id, interval
         );
-        Ok(Some(Self { _meter: provider }))
+        let meta = OtelMeta {
+            enabled: true,
+            endpoint: Some(sanitized_url),
+            protocol: config.protocol,
+            service_name: config.service_name.clone(),
+            instance_id: Some(instance_id),
+            export_interval_secs: interval,
+        };
+        Ok(Self {
+            _meter: Some(provider),
+            meta,
+        })
+    }
+
+    pub fn meta(&self) -> &OtelMeta {
+        &self.meta
+    }
+}
+
+/// Strip any embedded `user:pass@` credentials from an HTTP(S) URL.
+fn sanitize_url(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, tail) = rest.split_at(authority_end);
+    match authority.rsplit_once('@') {
+        Some((_, host)) => format!("{scheme}://{host}{tail}"),
+        None => url.to_string(),
     }
 }
 
@@ -430,5 +495,30 @@ mod tests {
         assert_eq!(client.service_name, "stunnel-client");
         assert_eq!(client.endpoint, None);
         assert_eq!(client.export_interval_secs, 15);
+    }
+
+    #[test]
+    fn otel_meta_sanitizes_credentials_and_disabled_state() {
+        assert_eq!(
+            sanitize_url("http://user:secret@10.0.0.36:4318/v1/metrics"),
+            "http://10.0.0.36:4318/v1/metrics"
+        );
+        assert_eq!(
+            sanitize_url("http://10.0.0.36:4318?token=a@b"),
+            "http://10.0.0.36:4318?token=a@b"
+        );
+        assert_eq!(
+            sanitize_url("http://10.0.0.36:4318/v1/metrics"),
+            "http://10.0.0.36:4318/v1/metrics"
+        );
+
+        let mut config = OtelConfig::for_service("stunnel-client");
+        config.export_interval_secs = 0;
+        let meta = OtelMeta::disabled(&config);
+        assert!(!meta.enabled);
+        assert_eq!(meta.endpoint, None);
+        assert_eq!(meta.service_name, "stunnel-client");
+        assert_eq!(meta.instance_id, None);
+        assert_eq!(meta.export_interval_secs, 1);
     }
 }

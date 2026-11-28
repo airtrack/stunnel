@@ -1,11 +1,11 @@
 use std::{net::SocketAddr, path::PathBuf};
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 pub mod quinn;
 pub mod s2n_quic;
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum CongestionControl {
     #[serde(rename = "bbr")]
     #[default]
@@ -14,7 +14,7 @@ pub enum CongestionControl {
     Fixed,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub struct QuicConfig {
     #[serde(default)]
     pub cc: CongestionControl,

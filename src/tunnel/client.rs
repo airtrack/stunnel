@@ -4,7 +4,8 @@ use log::{error, info};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use tokio::net::TcpStream;
 
-use crate::metrics::REVERSE_REGISTRATIONS;
+use crate::admin::ClientReverseTracker;
+use crate::metrics::record_reverse_registration;
 use crate::tunnel::{
     AcceptTunnel, ControlReply, OpenTunnel, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV, TYPE_UDP_FWD,
     Tunnel,
@@ -59,12 +60,13 @@ pub async fn run_reverse_tunnels<O, A>(
     opener: O,
     acceptor: A,
     reverse_tunnels: &[ReverseTunnel],
+    tracker: &ClientReverseTracker,
 ) -> std::io::Result<()>
 where
     O: OpenTunnel,
     A: AcceptTunnel,
 {
-    let control = run_control_tunnel(opener, reverse_tunnels);
+    let control = run_control_tunnel(opener, reverse_tunnels, tracker);
     let reverse = accept_reverse_tunnels(acceptor);
 
     futures::try_join!(control, reverse).map(|_| ())
@@ -75,6 +77,7 @@ where
 async fn run_control_tunnel<O>(
     mut opener: O,
     reverse_tunnels: &[ReverseTunnel],
+    tracker: &ClientReverseTracker,
 ) -> std::io::Result<()>
 where
     O: OpenTunnel,
@@ -86,7 +89,7 @@ where
     let mut tun = opener.open_tunnel().await?;
 
     tun.write_u8(TYPE_CONTROL).await?;
-    register_reverse_tunnels(&mut tun, reverse_tunnels).await?;
+    register_reverse_tunnels(&mut tun, reverse_tunnels, tracker).await?;
     tun.send_register_reverse_end().await?;
 
     let mut buf = [0u8; 64];
@@ -104,12 +107,13 @@ where
 async fn register_reverse_tunnels<S, R>(
     tun: &mut Tunnel<S, R>,
     reverse_tunnels: &[ReverseTunnel],
+    tracker: &ClientReverseTracker,
 ) -> std::io::Result<()>
 where
     S: AsyncWrite + Unpin,
     R: AsyncRead + Unpin,
 {
-    for rp in reverse_tunnels {
+    for (index, rp) in reverse_tunnels.iter().enumerate() {
         // retry a few times: after a reconnect the previous connection's
         // listeners may still hold the port on the server
         let mut registered = false;
@@ -122,7 +126,8 @@ where
                         "reverse proxy {} -> {}: bound on server {bind}",
                         rp.listen, rp.target
                     );
-                    metrics::counter!(REVERSE_REGISTRATIONS, "outcome" => "ok").increment(1);
+                    record_reverse_registration(true);
+                    tracker.set_bound(index, bind);
                     registered = true;
                     break;
                 }
@@ -133,7 +138,8 @@ where
                         rp.target,
                         attempt + 1
                     );
-                    metrics::counter!(REVERSE_REGISTRATIONS, "outcome" => "error").increment(1);
+                    record_reverse_registration(false);
+                    tracker.set_failed(index, reason);
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                 }
             }

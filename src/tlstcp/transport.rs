@@ -1,5 +1,6 @@
 use async_trait::async_trait;
 
+use crate::metrics::{Transport, record_transport_error, track_transport_connection};
 use crate::tunnel::{OpenTunnel, Tunnel};
 
 use super::{Connector, TlsReadStream, TlsWriteStream, split};
@@ -10,8 +11,11 @@ impl OpenTunnel for Connector {
     type R = TlsReadStream;
 
     async fn open_tunnel(&mut self) -> std::io::Result<Tunnel<Self::S, Self::R>> {
-        let stream = self.connect().await?;
+        let stream = self.connect().await.inspect_err(|_| {
+            record_transport_error(Transport::TlsTcp);
+        })?;
         let (read_half, write_half) = split(stream);
-        Ok(Tunnel::new(write_half, read_half))
+        let guard = track_transport_connection(Transport::TlsTcp);
+        Ok(Tunnel::new(write_half, read_half).with_guard(guard))
     }
 }

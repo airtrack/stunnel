@@ -2,6 +2,8 @@ use std::pin::Pin;
 
 use tokio::io::{AsyncRead, AsyncWrite};
 
+use crate::metrics::TransportConnectionGuard;
+
 pub mod client;
 pub mod server;
 
@@ -18,15 +20,21 @@ pub use transport::{AcceptTunnel, OpenTunnel};
 pub struct Tunnel<S, R> {
     s: S,
     r: R,
+    _guard: Option<TransportConnectionGuard>,
 }
 
 impl<S, R> Tunnel<S, R> {
     pub(crate) fn new(s: S, r: R) -> Self {
-        Self { s, r }
+        Self { s, r, _guard: None }
     }
 
-    pub fn split(self) -> (S, R) {
-        (self.s, self.r)
+    pub(crate) fn with_guard(mut self, guard: TransportConnectionGuard) -> Self {
+        self._guard = Some(guard);
+        self
+    }
+
+    pub fn split(&mut self) -> (&mut S, &mut R) {
+        (&mut self.s, &mut self.r)
     }
 }
 

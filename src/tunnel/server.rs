@@ -5,7 +5,8 @@ use tokio::{
     net::{TcpListener, TcpStream, UdpSocket},
 };
 
-use crate::metrics::{REVERSE_REGISTRATIONS, UDP_BYTES, UDP_PACKETS};
+use crate::admin::ServerReverseTracker;
+use crate::metrics::{UdpDirection, record_reverse_registration, record_udp_datagram};
 use crate::tunnel::{
     AcceptTunnel, AsyncReadDatagramExt, AsyncWriteDatagramExt, CTRL_ACK, CTRL_ERR,
     CTRL_REGISTER_REVERSE, CTRL_REGISTER_REVERSE_END, OpenTunnel, TYPE_CONTROL, TYPE_TCP_FWD,
@@ -43,7 +44,11 @@ where
 // The control tunnel task owns the reverse listeners of the connection: they
 // are joined with the control tunnel and end when it dies, and the control
 // tunnel is finished so the client reconnects and re-registers.
-pub async fn handle_all_kinds_tunnels<O, A>(opener: O, mut acceptor: A) -> std::io::Result<()>
+pub async fn handle_all_kinds_tunnels<O, A>(
+    opener: O,
+    mut acceptor: A,
+    reverse_tracker: ServerReverseTracker,
+) -> std::io::Result<()>
 where
     O: OpenTunnel,
     A: AcceptTunnel,
@@ -52,6 +57,7 @@ where
         let tun = acceptor.accept_tunnel().await?;
 
         let opener = opener.clone();
+        let reverse_tracker = reverse_tracker.clone();
 
         tokio::spawn(async move {
             match into_incoming(tun).await {
@@ -60,7 +66,7 @@ where
                     // connection: when it dies, the joined reverse listeners
                     // end with it, and the tunnel is finished so the client
                     // reconnects and re-registers
-                    handle_control_tunnel(tun, opener)
+                    handle_control_tunnel(tun, opener, reverse_tracker)
                         .await
                         .inspect_err(|error| {
                             log::error!("control tunnel error: {error}");
@@ -132,7 +138,7 @@ where
 }
 
 async fn copy_bidirectional_udp_socket<S, R>(
-    tun: Tunnel<S, R>,
+    mut tun: Tunnel<S, R>,
     socket: &UdpSocket,
 ) -> std::io::Result<(u64, u64)>
 where
@@ -147,8 +153,7 @@ where
         loop {
             let (n, from) = socket.recv_from(&mut buf).await?;
             send.send_datagram(&buf[..n], from).await?;
-            metrics::counter!(UDP_PACKETS, "direction" => "down").increment(1);
-            metrics::counter!(UDP_BYTES, "direction" => "down").increment(n as u64);
+            record_udp_datagram(UdpDirection::Down, n);
         }
     }
 
@@ -160,13 +165,12 @@ where
         loop {
             let (n, target) = recv.recv_datagram(&mut buf).await?;
             socket.send_to(&buf[..n], target).await?;
-            metrics::counter!(UDP_PACKETS, "direction" => "up").increment(1);
-            metrics::counter!(UDP_BYTES, "direction" => "up").increment(n as u64);
+            record_udp_datagram(UdpDirection::Up, n);
         }
     }
 
-    let (mut send, mut recv) = tun.split();
-    futures::try_join!(r(socket, &mut send), w(socket, &mut recv)).map(|_| (0, 0))
+    let (send, recv) = tun.split();
+    futures::try_join!(r(socket, send), w(socket, recv)).map(|_| (0, 0))
 }
 
 // Accepts TCP connections on the reverse listener and sends them back to the
@@ -214,13 +218,18 @@ where
 // they all end when any of them fails, typically the control tunnel dying.
 // Dropping the tunnel finishes its stream so the client reconnects and
 // re-registers.
-async fn handle_control_tunnel<S, R, O>(mut tun: Tunnel<S, R>, opener: O) -> std::io::Result<()>
+async fn handle_control_tunnel<S, R, O>(
+    mut tun: Tunnel<S, R>,
+    opener: O,
+    reverse_tracker: ServerReverseTracker,
+) -> std::io::Result<()>
 where
     S: AsyncWrite + Send + Unpin,
     R: AsyncRead + Send + Unpin,
     O: OpenTunnel,
 {
     let mut listeners = Vec::new();
+    let mut guards = Vec::new();
     loop {
         match tun.read_u8().await? {
             CTRL_REGISTER_REVERSE => {
@@ -231,15 +240,17 @@ where
                     Ok(listener) => {
                         let bind = listener.local_addr()?.to_string();
                         log::info!("reverse listener {listen} -> {target} bound: {bind}");
-                        listeners.push((listener, target));
-                        metrics::counter!(REVERSE_REGISTRATIONS, "outcome" => "ok").increment(1);
+                        record_reverse_registration(true);
 
                         tun.write_u8(CTRL_ACK).await?;
                         tun.write_str8(&bind).await?;
+
+                        guards.push(reverse_tracker.register(listen, bind, target.clone()));
+                        listeners.push((listener, target));
                     }
                     Err(error) => {
                         let reason = error.to_string();
-                        metrics::counter!(REVERSE_REGISTRATIONS, "outcome" => "error").increment(1);
+                        record_reverse_registration(false);
                         tun.write_u8(CTRL_ERR).await?;
                         tun.write_str8(&reason).await?;
                         log::error!("bind reverse listener {listen} failed: {reason}");
@@ -268,7 +279,9 @@ where
     }
     futs.push(Box::pin(hold_control_tunnel(tun)));
 
-    futures::future::try_join_all(futs).await.map(|_| ())
+    let result = futures::future::try_join_all(futs).await.map(|_| ());
+    drop(guards);
+    result
 }
 
 // Holds the control tunnel open after registration: reads until the

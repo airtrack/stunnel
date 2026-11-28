@@ -4,12 +4,12 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use serde::{Deserialize, de::DeserializeOwned};
+use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use crate::quic::{CongestionControl, QuicConfig};
 use crate::telemetry::OtelConfig;
 
-#[derive(Debug, Clone, Copy, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub enum TunnelType {
     #[serde(rename = "tlstcp")]
     TlsTcp,
@@ -19,7 +19,17 @@ pub enum TunnelType {
     S2nQuic,
 }
 
-#[derive(Debug, Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+impl TunnelType {
+    pub const fn quic_backend(self) -> Option<QuicBackend> {
+        match self {
+            Self::TlsTcp => None,
+            Self::Quinn => Some(QuicBackend::Quinn),
+            Self::S2nQuic => Some(QuicBackend::S2nQuic),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub enum QuicBackend {
     #[serde(rename = "quic")]
     Quinn,
@@ -28,7 +38,23 @@ pub enum QuicBackend {
     S2nQuic,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl QuicBackend {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Quinn => "quic",
+            Self::S2nQuic => "s2n-quic",
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct AdminConfig {
+    #[serde(default, deserialize_with = "parse_optional_socket_addr")]
+    pub listen: Option<SocketAddr>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ReverseProxyConfig {
     pub listen: SocketAddr,
     pub target: SocketAddr,
@@ -53,6 +79,9 @@ pub struct ClientConfig {
     #[serde(default = "client_otel")]
     pub otel: OtelConfig,
 
+    #[serde(default)]
+    pub admin: AdminConfig,
+
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub macos_logging: MacOsLogging,
@@ -61,7 +90,7 @@ pub struct ClientConfig {
 impl ClientConfig {
     pub fn validate(&self) -> io::Result<()> {
         validate_non_empty(&self.server_name, "server_name")?;
-        if !matches!(self.tunnel_type, TunnelType::TlsTcp) {
+        if self.tunnel_type.quic_backend().is_some() {
             validate_quic(&self.quic)?;
         }
 
@@ -74,7 +103,7 @@ impl ClientConfig {
     }
 }
 
-#[derive(Debug, Clone, Default, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ServerQuicConfig {
     #[serde(default)]
     pub server_type: QuicBackend,
@@ -93,6 +122,9 @@ pub struct ServerConfig {
 
     #[serde(default = "server_otel")]
     pub otel: OtelConfig,
+
+    #[serde(default)]
+    pub admin: AdminConfig,
 }
 
 impl ServerConfig {
@@ -167,6 +199,19 @@ fn invalid_config(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message.into())
 }
 
+fn parse_optional_socket_addr<'de, D>(deserializer: D) -> Result<Option<SocketAddr>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let raw = Option::<String>::deserialize(deserializer)?;
+    let Some(addr) = raw.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(None);
+    };
+    addr.parse::<SocketAddr>().map(Some).map_err(|error| {
+        serde::de::Error::custom(format!("invalid admin.listen {addr:?}: {error}"))
+    })
+}
+
 // The two binaries report under their own service name, so one dashboard can
 // be read against either end without editing the config.
 fn client_otel() -> OtelConfig {
@@ -228,11 +273,66 @@ mod tests {
                 fixed_bandwidth: 0,
             },
             otel: client_otel(),
+            admin: AdminConfig::default(),
             #[cfg(target_os = "macos")]
             macos_logging: MacOsLogging::default(),
         };
 
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn admin_config_is_optional_and_validates_socket_addr() {
+        let client: ClientConfig = toml::from_str(
+            r#"
+                socks5_listen = "127.0.0.1:1080"
+                http_listen = "127.0.0.1:8080"
+                server_addr = "127.0.0.1:12345"
+                server_name = "stunnel"
+                server_cert = "cert.pem"
+                private_key = "key.pem"
+                tunnel_type = "tlstcp"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(client.admin.listen, None);
+
+        let server: ServerConfig = toml::from_str(
+            r#"
+                listen = "127.0.0.1:12345"
+                priv_key = "key.pem"
+                cert = "cert.pem"
+                [admin]
+                listen = " 127.0.0.1:9090 "
+            "#,
+        )
+        .unwrap();
+        assert_eq!(server.admin.listen, Some("127.0.0.1:9090".parse().unwrap()));
+
+        let empty: ServerConfig = toml::from_str(
+            r#"
+                listen = "127.0.0.1:12345"
+                priv_key = "key.pem"
+                cert = "cert.pem"
+                [admin]
+                listen = "   "
+            "#,
+        )
+        .unwrap();
+        assert_eq!(empty.admin.listen, None);
+
+        let error = toml::from_str::<ServerConfig>(
+            r#"
+                listen = "127.0.0.1:12345"
+                priv_key = "key.pem"
+                cert = "cert.pem"
+                [admin]
+                listen = "not-an-addr"
+            "#,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(error.contains("admin.listen"), "{error}");
     }
 
     #[test]
