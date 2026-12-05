@@ -219,7 +219,7 @@ where
         let target = target.clone();
 
         tokio::spawn(async move {
-            let result = async {
+            async {
                 let mut tun = opener.open_tunnel().await?;
 
                 tun.write_u8(TYPE_TCP_REV).await?;
@@ -231,11 +231,11 @@ where
                 copy_bidirectional(&mut tun, &mut stream).await?;
                 Ok::<(), std::io::Error>(())
             }
-            .await;
-
-            if let Err(error) = result {
+            .await
+            .inspect_err(|error| {
                 log::error!("reverse tunnel to {target} error: {error}");
-            }
+            })
+            .ok();
         });
     }
 }
@@ -255,7 +255,7 @@ where
     R: AsyncRead + Send + Unpin,
     O: OpenTunnel,
 {
-    let (listeners, guards) = accept_reverse_registrations(&mut tun, &reverse_tracker).await?;
+    let (listeners, _guards) = accept_reverse_registrations(&mut tun, &reverse_tracker).await?;
 
     // registration done: the control tunnel becomes the holder of the
     // connection, run it together with the reverse listeners
@@ -269,9 +269,7 @@ where
     }
     futs.push(Box::pin(hold_control_tunnel(tun)));
 
-    let result = futures::future::try_join_all(futs).await.map(|_| ());
-    drop(guards);
-    result
+    futures::future::try_join_all(futs).await.map(|_| ())
 }
 
 pub(super) async fn accept_reverse_registrations<S, R>(

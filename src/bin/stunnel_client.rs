@@ -121,16 +121,17 @@ async fn run_tlstcp_reverse(
     pool_size: usize,
 ) -> std::io::Result<()> {
     loop {
-        if let Err(error) = run_dialback_reverse_tunnels(
+        run_dialback_reverse_tunnels(
             connector.clone(),
             reverse_tunnels,
             reverse_tracker,
             pool_size,
         )
         .await
-        {
+        .inspect_err(|error| {
             error!("tlstcp reverse control connection broken: {error}");
-        }
+        })
+        .ok();
         reverse_tracker.on_disconnected();
         tokio::time::sleep(RECONNECT_DELAY).await;
     }

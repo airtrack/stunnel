@@ -28,9 +28,12 @@ pub async fn start(addr: SocketAddr, state: AdminState) -> io::Result<()> {
 }
 
 async fn serve(listener: TcpListener, state: AdminState) {
-    if let Err(error) = axum::serve(listener, router(state)).await {
-        warn!("admin server error: {error}");
-    }
+    axum::serve(listener, router(state))
+        .await
+        .inspect_err(|error| {
+            warn!("admin server error: {error}");
+        })
+        .ok();
 }
 
 fn router(state: AdminState) -> Router {

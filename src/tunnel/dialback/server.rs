@@ -196,11 +196,12 @@ where
     let session_token = session.token();
     let attach_timeout = timeouts.attach_timeout;
     tokio::spawn(async move {
-        if let Err(error) =
-            relay_dialback_tunnel(sessions, session_token, token, rx, stream, attach_timeout).await
-        {
-            log::error!("reverse tunnel to {target} error: {error}");
-        }
+        relay_dialback_tunnel(sessions, session_token, token, rx, stream, attach_timeout)
+            .await
+            .inspect_err(|error| {
+                log::error!("reverse tunnel to {target} error: {error}");
+            })
+            .ok();
     });
     Ok(())
 }
