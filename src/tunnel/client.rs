@@ -1,18 +1,20 @@
 use std::future::Future;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use log::{error, info};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::admin::ClientReverseTracker;
 use crate::metrics::record_reverse_registration;
+use crate::tlstcp::MAX_REVERSE_POOL_SIZE;
 use crate::tunnel::{
-    AcceptTunnel, CTRL_OPEN_REVERSE, CTRL_PONG, ControlReply, ControlTimeouts, OpenTunnel,
-    ReverseToken, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV, TYPE_UDP_FWD, Tunnel,
+    AcceptTunnel, CTRL_OPEN_REVERSE, CTRL_PONG, CTRL_SESSION_READY, ControlReply, ControlTimeouts,
+    OpenTunnel, ReverseToken, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV, TYPE_UDP_FWD, Tunnel,
 };
 
 const MAX_PENDING_REJECTS: usize = 64;
@@ -205,11 +207,13 @@ where
 
 // Runs one reverse control session on a standalone transport (tlstcp): opens
 // a control tunnel, registers every reverse proxy, then stays in a single loop
-// handling keepalive pings, server open requests, and fast-fail rejections.
+// handling keepalive pings, standby pool replenishment, slow-path open
+// requests, and fast-fail rejections.
 pub async fn run_dialback_reverse_tunnels<O>(
     opener: O,
     reverse_tunnels: &[ReverseTunnel],
     tracker: &ClientReverseTracker,
+    pool_size: usize,
 ) -> std::io::Result<()>
 where
     O: OpenTunnel,
@@ -218,6 +222,7 @@ where
         opener,
         reverse_tunnels,
         tracker,
+        pool_size,
         ControlTimeouts::default(),
     )
     .await
@@ -227,6 +232,7 @@ pub(crate) async fn run_dialback_reverse_tunnels_with_timeouts<O>(
     mut opener: O,
     reverse_tunnels: &[ReverseTunnel],
     tracker: &ClientReverseTracker,
+    pool_size: usize,
     timeouts: ControlTimeouts,
 ) -> std::io::Result<()>
 where
@@ -238,11 +244,18 @@ where
 
     let mut tun = io_timeout(timeouts.attach_timeout, opener.open_tunnel()).await?;
 
-    tokio::time::timeout(timeouts.read_timeout, async {
+    let session_token = tokio::time::timeout(timeouts.read_timeout, async {
         tun.write_u8(TYPE_CONTROL).await?;
         register_reverse_tunnels(&mut tun, reverse_tunnels, tracker).await?;
         tun.send_register_reverse_end().await?;
-        Ok::<(), std::io::Error>(())
+
+        match tun.read_u8().await? {
+            CTRL_SESSION_READY => tun.read_reverse_token().await,
+            typ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("expected session ready message, got {typ}"),
+            )),
+        }
     })
     .await
     .map_err(|_| {
@@ -251,6 +264,12 @@ where
             "reverse registration timed out",
         )
     })??;
+
+    let pool_size = pool_size.min(MAX_REVERSE_POOL_SIZE);
+    let standby_slots = (pool_size > 0).then(|| Arc::new(Semaphore::new(pool_size)));
+    // Dropping `_shutdown_tx` when this session ends cancels all idle standby
+    // tasks without disturbing already-claimed active connections.
+    let (_shutdown_tx, shutdown_rx) = watch::channel(());
 
     let (reject_tx, mut reject_rx) = mpsc::channel::<ReverseToken>(MAX_PENDING_REJECTS);
     let mut ping = tokio::time::interval_at(
@@ -263,7 +282,7 @@ where
     loop {
         tokio::select! {
             // Single-byte opcode read keeps this branch cancel-safe against
-            // ping ticks and rejection sends.
+            // ping ticks, rejection sends, and standby slot refills.
             op = tun.read_u8() => {
                 match op? {
                     CTRL_PONG => {
@@ -300,6 +319,18 @@ where
                     }
                 }
             }
+            permit = acquire_standby_slot(&standby_slots) => {
+                let opener = opener.clone();
+                let shutdown_rx = shutdown_rx.clone();
+                tokio::spawn(async move {
+                    run_standby_tunnel(opener, session_token, permit, shutdown_rx, timeouts)
+                        .await
+                        .inspect_err(|error| {
+                            error!("standby reverse tunnel error: {error}");
+                        })
+                        .ok();
+                });
+            }
             _ = ping.tick() => {
                 io_timeout(timeouts.io_timeout, tun.send_ping()).await?;
             }
@@ -313,6 +344,140 @@ where
                 ));
             }
         }
+    }
+}
+
+async fn acquire_standby_slot(slots: &Option<Arc<Semaphore>>) -> OwnedSemaphorePermit {
+    match slots {
+        Some(slots) => slots.clone().acquire_owned().await.unwrap(),
+        None => std::future::pending().await,
+    }
+}
+
+async fn run_standby_tunnel<O>(
+    mut opener: O,
+    session_token: ReverseToken,
+    permit: OwnedSemaphorePermit,
+    mut shutdown_rx: watch::Receiver<()>,
+    timeouts: ControlTimeouts,
+) -> std::io::Result<()>
+where
+    O: OpenTunnel,
+{
+    let started = Instant::now();
+
+    let setup = tokio::select! {
+        _ = shutdown_rx.changed() => return Ok(()),
+        res = tokio::time::timeout(timeouts.attach_timeout, async {
+            let mut tun = opener.open_tunnel().await?;
+            tun.send_reverse_standby(session_token).await?;
+            Ok::<_, std::io::Error>(tun)
+        }) => res,
+    };
+
+    let mut tun = match setup {
+        Ok(Ok(tun)) => tun,
+        Ok(Err(error)) => {
+            wait_standby_backoff(&mut shutdown_rx, started, timeouts.standby_retry_delay).await;
+            return Err(error);
+        }
+        Err(_) => {
+            wait_standby_backoff(&mut shutdown_rx, started, timeouts.standby_retry_delay).await;
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "standby reverse tunnel connect timed out",
+            ));
+        }
+    };
+
+    let mut ping = tokio::time::interval_at(
+        Instant::now() + timeouts.ping_interval,
+        timeouts.ping_interval,
+    );
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut read_deadline = Instant::now() + timeouts.read_timeout;
+
+    let target = loop {
+        tokio::select! {
+            _ = shutdown_rx.changed() => return Ok(()),
+            op = tun.read_u8() => {
+                match op {
+                    Ok(CTRL_PONG) => {
+                        read_deadline = Instant::now() + timeouts.read_timeout;
+                    }
+                    Ok(TYPE_TCP_REV) => {
+                        let target = io_timeout(timeouts.io_timeout, tun.read_str8()).await?;
+                        break target;
+                    }
+                    Ok(typ) => {
+                        wait_standby_backoff(&mut shutdown_rx, started, timeouts.standby_retry_delay).await;
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("unexpected standby message: {typ}"),
+                        ));
+                    }
+                    Err(error) => {
+                        wait_standby_backoff(&mut shutdown_rx, started, timeouts.standby_retry_delay).await;
+                        return Err(error);
+                    }
+                }
+            }
+            _ = ping.tick() => {
+                if let Err(error) = io_timeout(timeouts.io_timeout, tun.send_ping()).await {
+                    wait_standby_backoff(&mut shutdown_rx, started, timeouts.standby_retry_delay).await;
+                    return Err(error);
+                }
+            }
+            _ = tokio::time::sleep_until(read_deadline) => {
+                wait_standby_backoff(&mut shutdown_rx, started, timeouts.standby_retry_delay).await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "standby reverse tunnel keepalive timed out",
+                ));
+            }
+        }
+    };
+
+    // Release the standby slot before serving the active stream so the control
+    // loop immediately warms a replacement in parallel.
+    drop(permit);
+
+    let mut local =
+        match tokio::time::timeout(timeouts.attach_timeout, TcpStream::connect(&target)).await {
+            Ok(Ok(stream)) => stream,
+            Ok(Err(error)) => {
+                let _ = io_timeout(timeouts.io_timeout, tun.send_standby_err()).await;
+                return Err(error);
+            }
+            Err(_) => {
+                let _ = io_timeout(timeouts.io_timeout, tun.send_standby_err()).await;
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("connect reverse target {target} timed out"),
+                ));
+            }
+        };
+    let _ = local.set_nodelay(true);
+
+    io_timeout(timeouts.io_timeout, tun.send_standby_ack()).await?;
+    copy_bidirectional(&mut tun, &mut local).await?;
+    Ok(())
+}
+
+async fn wait_standby_backoff(
+    shutdown_rx: &mut watch::Receiver<()>,
+    started: Instant,
+    retry_delay: Duration,
+) {
+    let Some(remaining) = retry_delay.checked_sub(started.elapsed()) else {
+        return;
+    };
+    if remaining.is_zero() {
+        return;
+    }
+    tokio::select! {
+        _ = shutdown_rx.changed() => {}
+        _ = tokio::time::sleep(remaining) => {}
     }
 }
 

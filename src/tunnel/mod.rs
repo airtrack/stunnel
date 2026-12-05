@@ -12,9 +12,10 @@ mod transport;
 
 pub use protocol::{AsyncReadDatagramExt, AsyncWriteDatagramExt};
 pub(crate) use protocol::{
-    CTRL_OPEN_REJECT, CTRL_OPEN_REVERSE, CTRL_PING, CTRL_PONG, CTRL_REGISTER_REVERSE,
-    CTRL_REGISTER_REVERSE_END, ControlReply, ControlTimeouts, ReverseToken, TYPE_CONTROL,
-    TYPE_TCP_FWD, TYPE_TCP_REV, TYPE_TCP_REV_ATTACH, TYPE_UDP_FWD,
+    CTRL_ACK, CTRL_ERR, CTRL_OPEN_REJECT, CTRL_OPEN_REVERSE, CTRL_PING, CTRL_PONG,
+    CTRL_REGISTER_REVERSE, CTRL_REGISTER_REVERSE_END, CTRL_SESSION_READY, ControlReply,
+    ControlTimeouts, ReverseToken, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV, TYPE_TCP_REV_ATTACH,
+    TYPE_TCP_REV_STANDBY, TYPE_UDP_FWD,
 };
 pub use transport::{AcceptTunnel, OpenTunnel};
 

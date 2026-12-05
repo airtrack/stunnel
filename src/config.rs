@@ -8,6 +8,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use crate::quic::{CongestionControl, QuicConfig};
 use crate::telemetry::OtelConfig;
+use crate::tlstcp::{MAX_REVERSE_POOL_SIZE, TlsTcpConfig};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub enum TunnelType {
@@ -74,6 +75,9 @@ pub struct ClientConfig {
     pub reverse_proxy: Vec<ReverseProxyConfig>,
 
     #[serde(default)]
+    pub tlstcp: TlsTcpConfig,
+
+    #[serde(default)]
     pub quic: QuicConfig,
 
     #[serde(default = "client_otel")]
@@ -90,6 +94,9 @@ pub struct ClientConfig {
 impl ClientConfig {
     pub fn validate(&self) -> io::Result<()> {
         validate_non_empty(&self.server_name, "server_name")?;
+        if self.tunnel_type == TunnelType::TlsTcp {
+            validate_tlstcp(&self.tlstcp)?;
+        }
         if self.tunnel_type.quic_backend().is_some() {
             validate_quic(&self.quic)?;
         }
@@ -171,6 +178,16 @@ where
             format!("parse config {}: {error}", path.display()),
         )
     })
+}
+
+fn validate_tlstcp(config: &TlsTcpConfig) -> io::Result<()> {
+    if config.reverse_pool_size > MAX_REVERSE_POOL_SIZE {
+        return Err(invalid_config(format!(
+            "tlstcp.reverse_pool_size must not exceed {MAX_REVERSE_POOL_SIZE}"
+        )));
+    }
+
+    Ok(())
 }
 
 fn validate_quic(config: &QuicConfig) -> io::Result<()> {
@@ -267,6 +284,9 @@ mod tests {
                 listen: "127.0.0.1:8081".parse().unwrap(),
                 target: "127.0.0.1:3000".parse().unwrap(),
             }],
+            tlstcp: TlsTcpConfig {
+                reverse_pool_size: 4,
+            },
             quic: QuicConfig {
                 cc: CongestionControl::Fixed,
                 loss_threshold: 0,
@@ -380,5 +400,60 @@ mod tests {
             client.otel.resolved_endpoint().as_deref(),
             Some("http://127.0.0.1:4318")
         );
+    }
+
+    #[test]
+    fn tlstcp_reverse_pool_size_defaults_to_zero_and_validates_limit() {
+        let default_client: ClientConfig = toml::from_str(
+            r#"
+                socks5_listen = "127.0.0.1:1080"
+                http_listen = "127.0.0.1:8080"
+                server_addr = "127.0.0.1:12345"
+                server_name = "stunnel"
+                server_cert = "cert.pem"
+                private_key = "key.pem"
+                tunnel_type = "tlstcp"
+            "#,
+        )
+        .unwrap();
+        assert_eq!(default_client.tlstcp.reverse_pool_size, 0);
+        assert!(default_client.validate().is_ok());
+
+        let valid_pool: ClientConfig = toml::from_str(
+            r#"
+                socks5_listen = "127.0.0.1:1080"
+                http_listen = "127.0.0.1:8080"
+                server_addr = "127.0.0.1:12345"
+                server_name = "stunnel"
+                server_cert = "cert.pem"
+                private_key = "key.pem"
+                tunnel_type = "tlstcp"
+                tlstcp = { reverse_pool_size = 4 }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(valid_pool.tlstcp.reverse_pool_size, 4);
+        assert!(valid_pool.validate().is_ok());
+
+        let too_large: ClientConfig = toml::from_str(&format!(
+            r#"
+                socks5_listen = "127.0.0.1:1080"
+                http_listen = "127.0.0.1:8080"
+                server_addr = "127.0.0.1:12345"
+                server_name = "stunnel"
+                server_cert = "cert.pem"
+                private_key = "key.pem"
+                tunnel_type = "tlstcp"
+                tlstcp = {{ reverse_pool_size = {} }}
+            "#,
+            MAX_REVERSE_POOL_SIZE + 1
+        ))
+        .unwrap();
+        assert!(too_large.validate().is_err());
+
+        // QUIC ignores tlstcp pool settings.
+        let mut quic_client = too_large;
+        quic_client.tunnel_type = TunnelType::S2nQuic;
+        assert!(quic_client.validate().is_ok());
     }
 }

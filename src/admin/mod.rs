@@ -25,6 +25,7 @@ use crate::config::{
 use crate::metrics::{ActiveConnectionsSnapshot, TotalsSnapshot};
 use crate::quic::QuicConfig;
 use crate::telemetry::OtelMeta;
+use crate::tlstcp::TlsTcpConfig;
 
 mod http;
 
@@ -63,6 +64,8 @@ pub struct ClientConfigMeta {
     pub server_addr: SocketAddr,
     pub server_name: String,
     pub tunnel_type: TunnelType,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tlstcp: Option<TlsTcpConfig>,
     pub quic: Option<QuicConfig>,
     pub reverse_proxy: Vec<ReverseProxyConfig>,
 }
@@ -477,6 +480,7 @@ impl AdminState {
         quic: QuicConnectionTracker,
         reverse: ClientReverseTracker,
     ) -> Self {
+        let tlstcp_meta = (config.tunnel_type == TunnelType::TlsTcp).then_some(config.tlstcp);
         let quic_meta = config.tunnel_type.quic_backend().map(|_| config.quic);
         let meta = MetaResponse {
             service: SERVICE_NAME,
@@ -489,6 +493,7 @@ impl AdminState {
                 server_addr: config.server_addr,
                 server_name: config.server_name.clone(),
                 tunnel_type: config.tunnel_type,
+                tlstcp: tlstcp_meta,
                 quic: quic_meta,
                 reverse_proxy: config.reverse_proxy.clone(),
             }),

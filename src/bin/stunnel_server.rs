@@ -11,7 +11,7 @@ use stunnel::{
     print_version, quic,
     telemetry::Telemetry,
     tlstcp,
-    tunnel::server::{PendingReverse, handle_all_kinds_tunnels, handle_standalone_tunnel},
+    tunnel::server::{ReverseSessions, handle_all_kinds_tunnels, handle_standalone_tunnel},
     version,
 };
 
@@ -25,16 +25,16 @@ async fn tlstcp_server(
         priv_key: config.priv_key,
     };
     let acceptor = tlstcp::server::new(&tlstcp_config).await?;
-    let pending = PendingReverse::new();
+    let sessions = ReverseSessions::new();
 
     loop {
         let accepting = acceptor.accept().await?;
-        let pending = pending.clone();
+        let sessions = sessions.clone();
         let reverse_tracker = reverse_tracker.clone();
 
         tokio::spawn(async move {
             if let Ok(tun) = accepting.accept_tunnel().await {
-                handle_standalone_tunnel(tun, pending, reverse_tracker)
+                handle_standalone_tunnel(tun, sessions, reverse_tracker)
                     .await
                     .inspect_err(|error| {
                         error!("handle tlstcp stream error: {error}");

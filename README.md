@@ -58,7 +58,8 @@ Multiple entries are supported. The client registers the listeners on the
 server when the tunnel connects and re-registers after reconnects. On QUIC the
 server opens streams on the same connection; on TLS-TCP the client keeps a
 control connection and dials a dedicated TLS-TCP data connection per accepted
-reverse connection.
+reverse connection (optionally pre-warmed with `tlstcp = { reverse_pool_size = 4 }`
+to skip TCP/TLS handshake latency on incoming connections).
 
 ## Work with autoproxy and gatewaysocks
 

@@ -117,7 +117,12 @@ async fn tlstcp_client(
     let connector = tlstcp::client::new(&tlstcp_config)?;
     let h = proxy::accept_http_tunnels(&http_listener, &connector, "tlstcp");
     let s = proxy::accept_socks5_tunnels(&socks5_listener, &connector, "tlstcp");
-    let r = run_tlstcp_reverse(connector.clone(), &reverse_tunnels, &reverse_tracker);
+    let r = run_tlstcp_reverse(
+        connector.clone(),
+        &reverse_tunnels,
+        &reverse_tracker,
+        config.tlstcp.reverse_pool_size,
+    );
 
     futures::try_join!(h, s, r).map(|_| ())
 }
@@ -126,14 +131,20 @@ async fn run_tlstcp_reverse(
     connector: tlstcp::Connector,
     reverse_tunnels: &[ReverseTunnel],
     reverse_tracker: &ClientReverseTracker,
+    pool_size: usize,
 ) -> std::io::Result<()> {
     if reverse_tunnels.is_empty() {
         return std::future::pending().await;
     }
 
     loop {
-        if let Err(error) =
-            run_dialback_reverse_tunnels(connector.clone(), reverse_tunnels, reverse_tracker).await
+        if let Err(error) = run_dialback_reverse_tunnels(
+            connector.clone(),
+            reverse_tunnels,
+            reverse_tracker,
+            pool_size,
+        )
+        .await
         {
             error!("tlstcp reverse control connection broken: {error}");
         }

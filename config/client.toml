@@ -16,6 +16,9 @@ tunnel_type = "tlstcp"
 #     { listen = "0.0.0.0:8082", target = "127.0.0.1:22" },
 # ]
 
+# tlstcp config (reverse_pool_size: pre-warmed standby connections for reverse_proxy, 0 disables pooling, max 64)
+# tlstcp = { reverse_pool_size = 4 }
+
 # quic config
 # quic = { cc = "bbr|fixed", loss_threshold = 20, fixed_bandwidth = 6000000 }
 

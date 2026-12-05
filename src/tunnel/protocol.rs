@@ -10,24 +10,29 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::Tunnel;
 
 // Tunnel type, the first byte of every tunnel. 0x00-0x01 are client initiated
-// (forward), 0x02 is server initiated (reverse, multiplexed transports), 0x03
-// is the client initiated control tunnel of a connection, 0x04 is a client
-// initiated reverse data tunnel attaching to a pending server accept.
+// (forward), 0x02 is server initiated (reverse, multiplexed transports) and also
+// activates a claimed standby tunnel, 0x03 is the client initiated control
+// tunnel of a connection, 0x04 is a client initiated reverse data tunnel
+// attaching to a pending server accept, 0x05 is a pre-warmed standby reverse
+// tunnel waiting to be claimed by a control session.
 pub(crate) const TYPE_UDP_FWD: u8 = 0x00;
 pub(crate) const TYPE_TCP_FWD: u8 = 0x01;
 pub(crate) const TYPE_TCP_REV: u8 = 0x02;
 pub(crate) const TYPE_CONTROL: u8 = 0x03;
 pub(crate) const TYPE_TCP_REV_ATTACH: u8 = 0x04;
+pub(crate) const TYPE_TCP_REV_STANDBY: u8 = 0x05;
 
-// Control messages, carried on a control tunnel after TYPE_CONTROL.
+// Control messages, carried on a control tunnel after TYPE_CONTROL (and
+// ping/pong + activation ack/err on standby tunnels).
 pub(crate) const CTRL_REGISTER_REVERSE: u8 = 0x01;
 // Sent by the client after all registrations. On multiplexed transports the
 // server holds the control tunnel as the liveness signal; on standalone
-// transports (tlstcp) the control tunnel switches to keepalive + reverse-open
-// signaling.
+// transports (tlstcp) the server replies with CTRL_SESSION_READY and switches
+// to keepalive + reverse-open signaling.
 pub(crate) const CTRL_REGISTER_REVERSE_END: u8 = 0x02;
 pub(crate) const CTRL_OPEN_REVERSE: u8 = 0x03;
 pub(crate) const CTRL_OPEN_REJECT: u8 = 0x04;
+pub(crate) const CTRL_SESSION_READY: u8 = 0x05;
 pub(crate) const CTRL_ACK: u8 = 0x10;
 pub(crate) const CTRL_ERR: u8 = 0x11;
 pub(crate) const CTRL_PING: u8 = 0x20;
@@ -68,6 +73,7 @@ pub(crate) struct ControlTimeouts {
     pub read_timeout: Duration,
     pub io_timeout: Duration,
     pub attach_timeout: Duration,
+    pub standby_retry_delay: Duration,
 }
 
 impl Default for ControlTimeouts {
@@ -77,6 +83,7 @@ impl Default for ControlTimeouts {
             read_timeout: Duration::from_secs(45),
             io_timeout: Duration::from_secs(10),
             attach_timeout: Duration::from_secs(10),
+            standby_retry_delay: Duration::from_secs(1),
         }
     }
 }
@@ -140,6 +147,12 @@ where
         self.flush().await
     }
 
+    pub(crate) async fn send_session_ready(&mut self, token: ReverseToken) -> std::io::Result<()> {
+        self.write_u8(CTRL_SESSION_READY).await?;
+        self.write_all(token.as_bytes()).await?;
+        self.flush().await
+    }
+
     pub(crate) async fn send_open_reverse(
         &mut self,
         token: ReverseToken,
@@ -170,6 +183,31 @@ where
     pub(crate) async fn send_reverse_attach(&mut self, token: ReverseToken) -> std::io::Result<()> {
         self.write_u8(TYPE_TCP_REV_ATTACH).await?;
         self.write_all(token.as_bytes()).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_reverse_standby(
+        &mut self,
+        session_token: ReverseToken,
+    ) -> std::io::Result<()> {
+        self.write_u8(TYPE_TCP_REV_STANDBY).await?;
+        self.write_all(session_token.as_bytes()).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_standby_open(&mut self, target: &str) -> std::io::Result<()> {
+        self.write_u8(TYPE_TCP_REV).await?;
+        self.write_str8(target).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_standby_ack(&mut self) -> std::io::Result<()> {
+        self.write_u8(CTRL_ACK).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_standby_err(&mut self) -> std::io::Result<()> {
+        self.write_u8(CTRL_ERR).await?;
         self.flush().await
     }
 }

@@ -79,6 +79,7 @@ mod tests {
     };
     use crate::quic::{CongestionControl, QuicConfig};
     use crate::telemetry::{OtelConfig, OtelMeta};
+    use crate::tlstcp::TlsTcpConfig;
 
     async fn send(app: &Router, method: Method, uri: &str) -> (StatusCode, Vec<u8>) {
         let req = Request::builder()
@@ -106,6 +107,7 @@ mod tests {
                 listen: "0.0.0.0:8081".parse().unwrap(),
                 target: "127.0.0.1:3000".parse().unwrap(),
             }],
+            tlstcp: TlsTcpConfig::default(),
             quic: QuicConfig {
                 cc: CongestionControl::Bbr,
                 loss_threshold: 20,
@@ -189,6 +191,9 @@ mod tests {
                 listen: "0.0.0.0:8081".parse().unwrap(),
                 target: "127.0.0.1:3000".parse().unwrap(),
             }],
+            tlstcp: TlsTcpConfig {
+                reverse_pool_size: 4,
+            },
             quic: QuicConfig::default(),
             otel: OtelConfig::for_service("stunnel-client"),
             admin: AdminConfig::default(),
@@ -210,6 +215,7 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         let meta: Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(meta["config"]["tunnel_type"], "tlstcp");
+        assert_eq!(meta["config"]["tlstcp"]["reverse_pool_size"], 4);
         assert!(meta["config"]["quic"].is_null());
 
         let (code, body) = send(&app, Method::GET, "/status").await;
