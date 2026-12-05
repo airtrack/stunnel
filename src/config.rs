@@ -9,7 +9,7 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 use crate::quic::{CongestionControl, QuicConfig};
 use crate::telemetry::OtelConfig;
 use crate::tlstcp::TlsTcpConfig;
-use crate::tunnel::MAX_REVERSE_POOL_SIZE;
+use crate::tunnel::{MAX_REVERSE_POOL_SIZE, client::ReverseTunnel};
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub enum TunnelType {
@@ -62,6 +62,15 @@ pub struct ReverseProxyConfig {
     pub target: SocketAddr,
 }
 
+impl From<&ReverseProxyConfig> for ReverseTunnel {
+    fn from(entry: &ReverseProxyConfig) -> Self {
+        Self {
+            listen: entry.listen,
+            target: entry.target,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClientConfig {
     pub socks5_listen: SocketAddr,
@@ -95,11 +104,9 @@ pub struct ClientConfig {
 impl ClientConfig {
     pub fn validate(&self) -> io::Result<()> {
         validate_non_empty(&self.server_name, "server_name")?;
-        if self.tunnel_type == TunnelType::TlsTcp {
-            validate_tlstcp(&self.tlstcp)?;
-        }
-        if self.tunnel_type.quic_backend().is_some() {
-            validate_quic(&self.quic)?;
+        match self.tunnel_type {
+            TunnelType::TlsTcp => validate_tlstcp(&self.tlstcp)?,
+            TunnelType::Quinn | TunnelType::S2nQuic => validate_quic(&self.quic)?,
         }
 
         #[cfg(target_os = "macos")]

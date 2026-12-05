@@ -106,53 +106,69 @@ impl Drop for TestServer {
     }
 }
 
-async fn wait_for_bound(tracker: &ClientReverseTracker, expected: usize) -> Vec<SocketAddr> {
+async fn unused_addr() -> SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+fn spawn_reverse_client(
+    server: &TestServer,
+    entries: &[ReverseProxyConfig],
+    tracker: &ClientReverseTracker,
+    pool_size: usize,
+) -> tokio::task::JoinHandle<()> {
+    let connector = server.connector.clone();
+    let reverse_tunnels: Vec<ReverseTunnel> = entries.iter().map(Into::into).collect();
+    let tracker = tracker.clone();
+    tokio::spawn(async move {
+        let _ =
+            run_dialback_reverse_tunnels(connector, &reverse_tunnels, &tracker, pool_size).await;
+    })
+}
+
+async fn wait_until<T>(desc: &str, mut f: impl FnMut() -> Option<T>) -> T {
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
-            let snap = tracker.snapshot();
-            if snap.entries.len() == expected
-                && snap
-                    .entries
-                    .iter()
-                    .all(|e| e.state == ReverseEntryState::Bound)
-            {
-                return snap
-                    .entries
-                    .into_iter()
-                    .map(|e| e.bound_addr.unwrap().parse().unwrap())
-                    .collect();
+            if let Some(value) = f() {
+                return value;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("timed out waiting for reverse listeners to bind")
+    .unwrap_or_else(|_| panic!("timed out waiting for {desc}"))
+}
+
+async fn wait_for_bound(tracker: &ClientReverseTracker, expected: usize) -> Vec<SocketAddr> {
+    wait_until("reverse listeners to bind", || {
+        let snap = tracker.snapshot();
+        (snap.entries.len() == expected
+            && snap
+                .entries
+                .iter()
+                .all(|e| e.state == ReverseEntryState::Bound))
+        .then(|| {
+            snap.entries
+                .into_iter()
+                .map(|e| e.bound_addr.unwrap().parse().unwrap())
+                .collect()
+        })
+    })
+    .await
 }
 
 async fn wait_for_server_listeners(tracker: &ServerReverseTracker, expected: usize) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if tracker.snapshot().listeners.len() == expected {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    wait_until("server reverse tracker state", || {
+        (tracker.snapshot().listeners.len() == expected).then_some(())
     })
-    .await
-    .expect("timed out waiting for server reverse tracker state");
+    .await;
 }
 
 async fn wait_for_standby<S, R>(sessions: &ReverseSessions<S, R>, expected: usize) {
-    tokio::time::timeout(Duration::from_secs(3), async {
-        loop {
-            if sessions.standby_count() == expected {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
+    wait_until("standby pool count", || {
+        (sessions.standby_count() == expected).then_some(())
     })
-    .await
-    .expect("timed out waiting for standby pool count");
+    .await;
 }
 
 #[tokio::test]
@@ -200,20 +216,8 @@ async fn tlstcp_reverse_proxy_multiple_listeners_concurrent_and_both_directions(
             target: banner_addr,
         },
     ];
-    let reverse_tunnels: Vec<ReverseTunnel> = entries
-        .iter()
-        .map(|e| ReverseTunnel {
-            listen: e.listen,
-            target: e.target,
-        })
-        .collect();
     let client_tracker = ClientReverseTracker::new(&entries);
-
-    let connector = server.connector.clone();
-    let tracker_clone = client_tracker.clone();
-    let client_task = tokio::spawn(async move {
-        let _ = run_dialback_reverse_tunnels(connector, &reverse_tunnels, &tracker_clone, 0).await;
-    });
+    let client_task = spawn_reverse_client(&server, &entries, &client_tracker, 0);
 
     let bound_addrs = wait_for_bound(&client_tracker, 2).await;
     wait_for_server_listeners(&server.reverse_tracker, 2).await;
@@ -273,26 +277,14 @@ async fn tlstcp_reverse_proxy_multiple_listeners_concurrent_and_both_directions(
 #[tokio::test]
 async fn tlstcp_reverse_proxy_rejects_unreachable_target_immediately() {
     let server = TestServer::start().await;
-
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_addr = closed.local_addr().unwrap();
-    drop(closed);
+    let closed_addr = unused_addr().await;
 
     let entries = vec![ReverseProxyConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         target: closed_addr,
     }];
-    let reverse_tunnels = vec![ReverseTunnel {
-        listen: entries[0].listen,
-        target: entries[0].target,
-    }];
     let client_tracker = ClientReverseTracker::new(&entries);
-
-    let connector = server.connector.clone();
-    let tracker_clone = client_tracker.clone();
-    let client_task = tokio::spawn(async move {
-        let _ = run_dialback_reverse_tunnels(connector, &reverse_tunnels, &tracker_clone, 0).await;
-    });
+    let client_task = spawn_reverse_client(&server, &entries, &client_tracker, 0);
 
     let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
     let started = Instant::now();
@@ -326,30 +318,15 @@ async fn tlstcp_reverse_proxy_reconnect_rebinds_same_port() {
         }
     });
 
-    // Reserve an ephemeral port, release it, and register that exact port.
-    let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let listen_addr = reserved.local_addr().unwrap();
-    drop(reserved);
-
+    let listen_addr = unused_addr().await;
     let entries = vec![ReverseProxyConfig {
-        listen: listen_addr,
-        target: backend_addr,
-    }];
-    let reverse_tunnels = vec![ReverseTunnel {
         listen: listen_addr,
         target: backend_addr,
     }];
     let client_tracker = ClientReverseTracker::new(&entries);
 
     // First session.
-    let c1 = {
-        let connector = server.connector.clone();
-        let tunnels = reverse_tunnels.clone();
-        let tracker = client_tracker.clone();
-        tokio::spawn(async move {
-            let _ = run_dialback_reverse_tunnels(connector, &tunnels, &tracker, 0).await;
-        })
-    };
+    let c1 = spawn_reverse_client(&server, &entries, &client_tracker, 0);
     assert_eq!(wait_for_bound(&client_tracker, 1).await[0], listen_addr);
 
     let mut ext = TcpStream::connect(listen_addr).await.unwrap();
@@ -363,14 +340,7 @@ async fn tlstcp_reverse_proxy_reconnect_rebinds_same_port() {
     wait_for_server_listeners(&server.reverse_tracker, 0).await;
 
     // Second session rebinds the same port cleanly.
-    let c2 = {
-        let connector = server.connector.clone();
-        let tunnels = reverse_tunnels.clone();
-        let tracker = client_tracker.clone();
-        tokio::spawn(async move {
-            let _ = run_dialback_reverse_tunnels(connector, &tunnels, &tracker, 0).await;
-        })
-    };
+    let c2 = spawn_reverse_client(&server, &entries, &client_tracker, 0);
     assert_eq!(wait_for_bound(&client_tracker, 1).await[0], listen_addr);
 
     let mut ext = TcpStream::connect(listen_addr).await.unwrap();
@@ -404,17 +374,8 @@ async fn tlstcp_reverse_pool_fast_path_replenish_and_slow_path_fallback() {
         listen: "127.0.0.1:0".parse().unwrap(),
         target: echo_addr,
     }];
-    let reverse_tunnels = vec![ReverseTunnel {
-        listen: entries[0].listen,
-        target: entries[0].target,
-    }];
     let client_tracker = ClientReverseTracker::new(&entries);
-
-    let connector = server.connector.clone();
-    let tracker_clone = client_tracker.clone();
-    let client_task = tokio::spawn(async move {
-        let _ = run_dialback_reverse_tunnels(connector, &reverse_tunnels, &tracker_clone, 2).await;
-    });
+    let client_task = spawn_reverse_client(&server, &entries, &client_tracker, 2);
 
     let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
     wait_for_standby(&server.sessions, 2).await;
@@ -451,26 +412,14 @@ async fn tlstcp_reverse_pool_fast_path_replenish_and_slow_path_fallback() {
 #[tokio::test]
 async fn tlstcp_reverse_pool_rejects_unreachable_target_and_replenishes() {
     let server = TestServer::start().await;
-
-    let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let closed_addr = closed.local_addr().unwrap();
-    drop(closed);
+    let closed_addr = unused_addr().await;
 
     let entries = vec![ReverseProxyConfig {
         listen: "127.0.0.1:0".parse().unwrap(),
         target: closed_addr,
     }];
-    let reverse_tunnels = vec![ReverseTunnel {
-        listen: entries[0].listen,
-        target: entries[0].target,
-    }];
     let client_tracker = ClientReverseTracker::new(&entries);
-
-    let connector = server.connector.clone();
-    let tracker_clone = client_tracker.clone();
-    let client_task = tokio::spawn(async move {
-        let _ = run_dialback_reverse_tunnels(connector, &reverse_tunnels, &tracker_clone, 2).await;
-    });
+    let client_task = spawn_reverse_client(&server, &entries, &client_tracker, 2);
 
     let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
     wait_for_standby(&server.sessions, 2).await;
@@ -518,17 +467,8 @@ async fn tlstcp_reverse_pool_control_disconnect_clears_idle_but_keeps_active() {
         listen: "127.0.0.1:0".parse().unwrap(),
         target: echo_addr,
     }];
-    let reverse_tunnels = vec![ReverseTunnel {
-        listen: entries[0].listen,
-        target: entries[0].target,
-    }];
     let client_tracker = ClientReverseTracker::new(&entries);
-
-    let connector = server.connector.clone();
-    let tracker_clone = client_tracker.clone();
-    let client_task = tokio::spawn(async move {
-        let _ = run_dialback_reverse_tunnels(connector, &reverse_tunnels, &tracker_clone, 3).await;
-    });
+    let client_task = spawn_reverse_client(&server, &entries, &client_tracker, 3);
 
     let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
     wait_for_standby(&server.sessions, 3).await;

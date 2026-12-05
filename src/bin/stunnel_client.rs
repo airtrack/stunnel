@@ -36,13 +36,7 @@ impl QuicRuntime {
         quic_tracker: QuicConnectionTracker,
         reverse_tracker: ClientReverseTracker,
     ) -> Self {
-        let reverse_tunnels = reverse_proxy
-            .iter()
-            .map(|entry| ReverseTunnel {
-                listen: entry.listen,
-                target: entry.target,
-            })
-            .collect();
+        let reverse_tunnels = reverse_proxy.iter().map(Into::into).collect();
         Self {
             http_listener,
             socks5_listener,
@@ -105,14 +99,7 @@ async fn tlstcp_client(
         cert: config.server_cert,
         priv_key: config.private_key,
     };
-    let reverse_tunnels: Vec<ReverseTunnel> = config
-        .reverse_proxy
-        .iter()
-        .map(|entry| ReverseTunnel {
-            listen: entry.listen,
-            target: entry.target,
-        })
-        .collect();
+    let reverse_tunnels: Vec<ReverseTunnel> = config.reverse_proxy.iter().map(Into::into).collect();
 
     let connector = tlstcp::client::new(&tlstcp_config)?;
     let h = proxy::accept_http_tunnels(&http_listener, &connector, "tlstcp");
@@ -133,10 +120,6 @@ async fn run_tlstcp_reverse(
     reverse_tracker: &ClientReverseTracker,
     pool_size: usize,
 ) -> std::io::Result<()> {
-    if reverse_tunnels.is_empty() {
-        return std::future::pending().await;
-    }
-
     loop {
         if let Err(error) = run_dialback_reverse_tunnels(
             connector.clone(),
