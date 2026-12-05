@@ -1,15 +1,21 @@
+use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
 
 use log::{error, info};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, copy_bidirectional};
 use tokio::net::TcpStream;
+use tokio::sync::mpsc;
+use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::admin::ClientReverseTracker;
 use crate::metrics::record_reverse_registration;
 use crate::tunnel::{
-    AcceptTunnel, ControlReply, OpenTunnel, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV, TYPE_UDP_FWD,
-    Tunnel,
+    AcceptTunnel, CTRL_OPEN_REVERSE, CTRL_PONG, ControlReply, ControlTimeouts, OpenTunnel,
+    ReverseToken, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV, TYPE_UDP_FWD, Tunnel,
 };
+
+const MAX_PENDING_REJECTS: usize = 64;
 
 #[derive(Clone)]
 pub struct ReverseTunnel {
@@ -195,4 +201,166 @@ where
 
     copy_bidirectional(tun, &mut stream).await?;
     Ok(())
+}
+
+// Runs one reverse control session on a standalone transport (tlstcp): opens
+// a control tunnel, registers every reverse proxy, then stays in a single loop
+// handling keepalive pings, server open requests, and fast-fail rejections.
+pub async fn run_dialback_reverse_tunnels<O>(
+    opener: O,
+    reverse_tunnels: &[ReverseTunnel],
+    tracker: &ClientReverseTracker,
+) -> std::io::Result<()>
+where
+    O: OpenTunnel,
+{
+    run_dialback_reverse_tunnels_with_timeouts(
+        opener,
+        reverse_tunnels,
+        tracker,
+        ControlTimeouts::default(),
+    )
+    .await
+}
+
+pub(crate) async fn run_dialback_reverse_tunnels_with_timeouts<O>(
+    mut opener: O,
+    reverse_tunnels: &[ReverseTunnel],
+    tracker: &ClientReverseTracker,
+    timeouts: ControlTimeouts,
+) -> std::io::Result<()>
+where
+    O: OpenTunnel,
+{
+    if reverse_tunnels.is_empty() {
+        return std::future::pending().await;
+    }
+
+    let mut tun = io_timeout(timeouts.attach_timeout, opener.open_tunnel()).await?;
+
+    tokio::time::timeout(timeouts.read_timeout, async {
+        tun.write_u8(TYPE_CONTROL).await?;
+        register_reverse_tunnels(&mut tun, reverse_tunnels, tracker).await?;
+        tun.send_register_reverse_end().await?;
+        Ok::<(), std::io::Error>(())
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "reverse registration timed out",
+        )
+    })??;
+
+    let (reject_tx, mut reject_rx) = mpsc::channel::<ReverseToken>(MAX_PENDING_REJECTS);
+    let mut ping = tokio::time::interval_at(
+        Instant::now() + timeouts.ping_interval,
+        timeouts.ping_interval,
+    );
+    ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let mut read_deadline = Instant::now() + timeouts.read_timeout;
+
+    loop {
+        tokio::select! {
+            // Single-byte opcode read keeps this branch cancel-safe against
+            // ping ticks and rejection sends.
+            op = tun.read_u8() => {
+                match op? {
+                    CTRL_PONG => {
+                        read_deadline = Instant::now() + timeouts.read_timeout;
+                    }
+                    CTRL_OPEN_REVERSE => {
+                        let token = io_timeout(timeouts.io_timeout, tun.read_reverse_token()).await?;
+                        let target = io_timeout(timeouts.io_timeout, tun.read_str8()).await?;
+                        read_deadline = Instant::now() + timeouts.read_timeout;
+
+                        let opener = opener.clone();
+                        let reject_tx = reject_tx.clone();
+                        let attach_timeout = timeouts.attach_timeout;
+                        tokio::spawn(async move {
+                            handle_dialback_reverse_tunnel(
+                                opener,
+                                token,
+                                target,
+                                reject_tx,
+                                attach_timeout,
+                            )
+                            .await
+                            .inspect_err(|error| {
+                                error!("reverse tunnel error: {error}");
+                            })
+                            .ok();
+                        });
+                    }
+                    typ => {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!("unknown control message: {typ}"),
+                        ));
+                    }
+                }
+            }
+            _ = ping.tick() => {
+                io_timeout(timeouts.io_timeout, tun.send_ping()).await?;
+            }
+            Some(token) = reject_rx.recv() => {
+                io_timeout(timeouts.io_timeout, tun.send_open_reject(token)).await?;
+            }
+            _ = tokio::time::sleep_until(read_deadline) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "control tunnel keepalive timed out",
+                ));
+            }
+        }
+    }
+}
+
+async fn handle_dialback_reverse_tunnel<O>(
+    mut opener: O,
+    token: ReverseToken,
+    target: String,
+    reject_tx: mpsc::Sender<ReverseToken>,
+    attach_timeout: Duration,
+) -> std::io::Result<()>
+where
+    O: OpenTunnel,
+{
+    let deadline = Instant::now() + attach_timeout;
+
+    let setup = tokio::time::timeout_at(deadline, async {
+        let local = TcpStream::connect(&target).await?;
+        let _ = local.set_nodelay(true);
+
+        let mut tun = opener.open_tunnel().await?;
+        tun.send_reverse_attach(token).await?;
+        Ok::<_, std::io::Error>((local, tun))
+    })
+    .await
+    .map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("reverse tunnel attach to {target} timed out"),
+        )
+    });
+
+    let (mut local, mut tun) = match setup {
+        Ok(Ok(pair)) => pair,
+        Ok(Err(error)) | Err(error) => {
+            let _ = reject_tx.try_send(token);
+            return Err(error);
+        }
+    };
+
+    copy_bidirectional(&mut tun, &mut local).await?;
+    Ok(())
+}
+
+async fn io_timeout<F, T>(duration: Duration, fut: F) -> std::io::Result<T>
+where
+    F: Future<Output = std::io::Result<T>>,
+{
+    tokio::time::timeout(duration, fut)
+        .await
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::TimedOut, "control i/o timed out"))?
 }

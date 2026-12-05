@@ -21,8 +21,13 @@ pub struct Acceptor {
 }
 
 impl Acceptor {
+    pub fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.listener.local_addr()
+    }
+
     pub async fn accept(&self) -> std::io::Result<Accepting> {
         let (stream, _) = self.listener.accept().await?;
+        let _ = stream.set_nodelay(true);
         let acceptor = self.acceptor.clone();
         Ok(Accepting { stream, acceptor })
     }

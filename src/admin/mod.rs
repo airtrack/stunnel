@@ -31,7 +31,6 @@ mod http;
 pub use http::start;
 
 const SERVICE_NAME: &str = "stunnel";
-const TLSTCP_REVERSE_NOTE: &str = "reverse_proxy is not active when tunnel_type is tlstcp";
 
 #[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
@@ -234,7 +233,6 @@ pub enum ReverseEntryState {
     Pending,
     Bound,
     Failed,
-    Unsupported,
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
@@ -254,7 +252,6 @@ pub struct ClientReverseSnapshot {
 }
 
 struct ClientReverseInner {
-    supported: bool,
     entries: Mutex<Vec<ClientReverseEntry>>,
 }
 
@@ -269,19 +266,13 @@ impl ClientReverseTracker {
         Self { inner: None }
     }
 
-    pub fn new(tunnel_type: TunnelType, entries: &[ReverseProxyConfig]) -> Self {
-        let supported = tunnel_type.quic_backend().is_some();
-        let initial_state = if supported {
-            ReverseEntryState::Pending
-        } else {
-            ReverseEntryState::Unsupported
-        };
+    pub fn new(entries: &[ReverseProxyConfig]) -> Self {
         let entries = entries
             .iter()
             .map(|entry| ClientReverseEntry {
                 listen: entry.listen,
                 target: entry.target,
-                state: initial_state,
+                state: ReverseEntryState::Pending,
                 bound_addr: None,
                 error: None,
             })
@@ -289,7 +280,6 @@ impl ClientReverseTracker {
 
         Self {
             inner: Some(Arc::new(ClientReverseInner {
-                supported,
                 entries: Mutex::new(entries),
             })),
         }
@@ -319,15 +309,12 @@ impl ClientReverseTracker {
         }
     }
 
-    /// Clears active bindings when the QUIC connection drops while keeping any
-    /// failed entry's last error visible until the next attempt updates it.
+    /// Clears active bindings when the control connection drops while keeping
+    /// any failed entry's last error visible until the next attempt updates it.
     pub fn on_disconnected(&self) {
         let Some(inner) = &self.inner else {
             return;
         };
-        if !inner.supported {
-            return;
-        }
         let mut entries = inner.entries.lock().unwrap();
         for entry in entries.iter_mut() {
             if entry.state == ReverseEntryState::Bound {
@@ -347,8 +334,8 @@ impl ClientReverseTracker {
         };
         let entries = inner.entries.lock().unwrap().clone();
         ClientReverseSnapshot {
-            supported: inner.supported,
-            note: (!inner.supported).then_some(TLSTCP_REVERSE_NOTE),
+            supported: true,
+            note: None,
             entries,
         }
     }
@@ -642,7 +629,7 @@ mod tests {
     }
 
     #[test]
-    fn client_reverse_tracker_handles_tlstcp_and_quic_states() {
+    fn client_reverse_tracker_tracks_bound_failed_and_disconnect_states() {
         let entries = vec![
             ReverseProxyConfig {
                 listen: "0.0.0.0:8081".parse().unwrap(),
@@ -654,21 +641,21 @@ mod tests {
             },
         ];
 
-        let tlstcp = ClientReverseTracker::new(TunnelType::TlsTcp, &entries).snapshot();
-        assert!(!tlstcp.supported);
-        assert!(tlstcp.note.is_some());
+        let tracker = ClientReverseTracker::new(&entries);
+        let initial = tracker.snapshot();
+        assert!(initial.supported);
+        assert_eq!(initial.note, None);
         assert!(
-            tlstcp
+            initial
                 .entries
                 .iter()
-                .all(|e| e.state == ReverseEntryState::Unsupported)
+                .all(|e| e.state == ReverseEntryState::Pending)
         );
 
-        let quic = ClientReverseTracker::new(TunnelType::S2nQuic, &entries);
-        quic.set_bound(0, "0.0.0.0:8081".into());
-        quic.set_failed(1, "address in use".into());
+        tracker.set_bound(0, "0.0.0.0:8081".into());
+        tracker.set_failed(1, "address in use".into());
 
-        let snap = quic.snapshot();
+        let snap = tracker.snapshot();
         assert!(snap.supported);
         assert_eq!(snap.note, None);
         assert_eq!(snap.entries[0].state, ReverseEntryState::Bound);
@@ -677,8 +664,8 @@ mod tests {
         assert_eq!(snap.entries[1].error.as_deref(), Some("address in use"));
 
         // Disconnect clears bound entries back to pending but preserves failed error.
-        quic.on_disconnected();
-        let snap = quic.snapshot();
+        tracker.on_disconnected();
+        let snap = tracker.snapshot();
         assert_eq!(snap.entries[0].state, ReverseEntryState::Pending);
         assert_eq!(snap.entries[0].bound_addr, None);
         assert_eq!(snap.entries[1].state, ReverseEntryState::Failed);

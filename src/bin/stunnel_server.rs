@@ -11,37 +11,35 @@ use stunnel::{
     print_version, quic,
     telemetry::Telemetry,
     tlstcp,
-    tunnel::server::{handle_all_kinds_tunnels, handle_forward_tunnel},
+    tunnel::server::{PendingReverse, handle_all_kinds_tunnels, handle_standalone_tunnel},
     version,
 };
 
-async fn tlstcp_server(config: ServerConfig) -> std::io::Result<()> {
+async fn tlstcp_server(
+    config: ServerConfig,
+    reverse_tracker: ServerReverseTracker,
+) -> std::io::Result<()> {
     let tlstcp_config = tlstcp::server::Config {
         addr: config.listen,
         cert: config.cert,
         priv_key: config.priv_key,
     };
     let acceptor = tlstcp::server::new(&tlstcp_config).await?;
+    let pending = PendingReverse::new();
 
     loop {
         let accepting = acceptor.accept().await?;
+        let pending = pending.clone();
+        let reverse_tracker = reverse_tracker.clone();
 
         tokio::spawn(async move {
-            match accepting.accept().await {
-                Ok(conn) => {
-                    let _guard = track_transport_connection(Transport::TlsTcp);
-
-                    let (mut reader, mut writer) = tlstcp::split(conn);
-                    handle_forward_tunnel(&mut writer, &mut reader)
-                        .await
-                        .inspect_err(|error| {
-                            error!("handle tlstcp stream error: {error}");
-                        })
-                        .ok();
-                }
-                Err(_) => {
-                    record_transport_error(Transport::TlsTcp);
-                }
+            if let Ok(tun) = accepting.accept_tunnel().await {
+                handle_standalone_tunnel(tun, pending, reverse_tracker)
+                    .await
+                    .inspect_err(|error| {
+                        error!("handle tlstcp stream error: {error}");
+                    })
+                    .ok();
             }
         });
     }
@@ -200,7 +198,7 @@ async fn main() -> ExitCode {
         None => ServerReverseTracker::disabled(),
     };
 
-    let t = tlstcp_server(config.clone());
+    let t = tlstcp_server(config.clone(), reverse_tracker.clone());
     let result = match config.quic.server_type {
         QuicBackend::S2nQuic => {
             futures::try_join!(t, s2n_server(config, reverse_tracker)).map(|_| ())

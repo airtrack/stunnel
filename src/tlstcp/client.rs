@@ -23,6 +23,7 @@ pub struct Connector {
 impl Connector {
     pub async fn connect(&self) -> std::io::Result<TlsStream> {
         let stream = TcpStream::connect(&self.server_addr).await?;
+        let _ = stream.set_nodelay(true);
         let domain = ServerName::try_from(self.server_name.as_str())
             .map_err(std::io::Error::other)?
             .to_owned();

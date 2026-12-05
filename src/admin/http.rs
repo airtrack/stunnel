@@ -120,7 +120,7 @@ mod tests {
         let quic = QuicConnectionTracker::new(QuicBackend::S2nQuic);
         quic.begin_attempt();
         quic.on_connected("42");
-        let reverse = ClientReverseTracker::new(config.tunnel_type, &config.reverse_proxy);
+        let reverse = ClientReverseTracker::new(&config.reverse_proxy);
         reverse.set_bound(0, "0.0.0.0:8081".into());
 
         let app = router(AdminState::client(
@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn tlstcp_client_marks_reverse_proxy_unsupported_and_omits_quic() {
+    async fn tlstcp_client_supports_reverse_proxy_and_omits_quic() {
         let config = ClientConfig {
             socks5_listen: "127.0.0.1:1080".parse().unwrap(),
             http_listen: "127.0.0.1:8080".parse().unwrap(),
@@ -196,7 +196,7 @@ mod tests {
             macos_logging: Default::default(),
         };
 
-        let reverse = ClientReverseTracker::new(config.tunnel_type, &config.reverse_proxy);
+        let reverse = ClientReverseTracker::new(&config.reverse_proxy);
         let app = router(AdminState::client(
             &config,
             crate::version("stunnel_client"),
@@ -216,17 +216,9 @@ mod tests {
         assert_eq!(code, StatusCode::OK);
         let status: Value = serde_json::from_slice(&body).unwrap();
         assert!(status.get("quic_connection").is_none());
-        assert_eq!(status["reverse_proxy"]["supported"], false);
-        assert!(
-            status["reverse_proxy"]["note"]
-                .as_str()
-                .unwrap()
-                .contains("tlstcp")
-        );
-        assert_eq!(
-            status["reverse_proxy"]["entries"][0]["state"],
-            "unsupported"
-        );
+        assert_eq!(status["reverse_proxy"]["supported"], true);
+        assert!(status["reverse_proxy"]["note"].is_null());
+        assert_eq!(status["reverse_proxy"]["entries"][0]["state"], "pending");
     }
 
     #[tokio::test]

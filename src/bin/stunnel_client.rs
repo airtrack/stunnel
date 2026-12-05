@@ -10,7 +10,10 @@ use stunnel::{
     print_version, proxy, quic,
     telemetry::Telemetry,
     tlstcp,
-    tunnel::{AcceptTunnel, OpenTunnel, client::ReverseTunnel},
+    tunnel::{
+        AcceptTunnel, OpenTunnel,
+        client::{ReverseTunnel, run_dialback_reverse_tunnels},
+    },
     version,
 };
 use tokio::net::TcpListener;
@@ -94,6 +97,7 @@ async fn tlstcp_client(
     config: ClientConfig,
     http_listener: TcpListener,
     socks5_listener: TcpListener,
+    reverse_tracker: ClientReverseTracker,
 ) -> std::io::Result<()> {
     let tlstcp_config = tlstcp::client::Config {
         server_addr: config.server_addr,
@@ -101,12 +105,41 @@ async fn tlstcp_client(
         cert: config.server_cert,
         priv_key: config.private_key,
     };
+    let reverse_tunnels: Vec<ReverseTunnel> = config
+        .reverse_proxy
+        .iter()
+        .map(|entry| ReverseTunnel {
+            listen: entry.listen,
+            target: entry.target,
+        })
+        .collect();
 
     let connector = tlstcp::client::new(&tlstcp_config)?;
     let h = proxy::accept_http_tunnels(&http_listener, &connector, "tlstcp");
     let s = proxy::accept_socks5_tunnels(&socks5_listener, &connector, "tlstcp");
+    let r = run_tlstcp_reverse(connector.clone(), &reverse_tunnels, &reverse_tracker);
 
-    futures::try_join!(h, s).map(|_| ())
+    futures::try_join!(h, s, r).map(|_| ())
+}
+
+async fn run_tlstcp_reverse(
+    connector: tlstcp::Connector,
+    reverse_tunnels: &[ReverseTunnel],
+    reverse_tracker: &ClientReverseTracker,
+) -> std::io::Result<()> {
+    if reverse_tunnels.is_empty() {
+        return std::future::pending().await;
+    }
+
+    loop {
+        if let Err(error) =
+            run_dialback_reverse_tunnels(connector.clone(), reverse_tunnels, reverse_tracker).await
+        {
+            error!("tlstcp reverse control connection broken: {error}");
+        }
+        reverse_tracker.on_disconnected();
+        tokio::time::sleep(RECONNECT_DELAY).await;
+    }
 }
 
 async fn quinn_client(config: ClientConfig, rt: QuicRuntime) -> std::io::Result<()> {
@@ -261,7 +294,7 @@ async fn main() -> ExitCode {
                 .tunnel_type
                 .quic_backend()
                 .map_or_else(QuicConnectionTracker::disabled, QuicConnectionTracker::new);
-            let reverse = ClientReverseTracker::new(config.tunnel_type, &config.reverse_proxy);
+            let reverse = ClientReverseTracker::new(&config.reverse_proxy);
             let state = AdminState::client(
                 &config,
                 client_version,
@@ -283,7 +316,9 @@ async fn main() -> ExitCode {
     };
 
     let result = match config.tunnel_type {
-        TunnelType::TlsTcp => tlstcp_client(config, http_listener, socks5_listener).await,
+        TunnelType::TlsTcp => {
+            tlstcp_client(config, http_listener, socks5_listener, reverse_tracker).await
+        }
         TunnelType::Quinn => {
             let rt = QuicRuntime::new(
                 http_listener,

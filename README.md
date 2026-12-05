@@ -40,7 +40,7 @@ Simple SOCKS5/HTTP tunnel. SOCKS5 on client side provides NO AUTHENTICATION TCP/
 
 Browser connect client address(`127.0.0.1:1080`) via SOCKS5 or connect client address(`127.0.0.1:8080`) via HTTP.
 
-## Reverse proxy(`quic`/`s2n-quic`)
+## Reverse proxy(`tlstcp`/`quic`/`s2n-quic`)
 
 The client can register reverse TCP listeners on the server: the server listens
 on the configured address, and every connection is forwarded through the tunnel
@@ -55,8 +55,10 @@ reverse_proxy = [
 ```
 
 Multiple entries are supported. The client registers the listeners on the
-server when the tunnel connects and re-registers after reconnects. The server
-opens streams on the same QUIC connection.
+server when the tunnel connects and re-registers after reconnects. On QUIC the
+server opens streams on the same connection; on TLS-TCP the client keeps a
+control connection and dials a dedicated TLS-TCP data connection per accepted
+reverse connection.
 
 ## Work with autoproxy and gatewaysocks
 

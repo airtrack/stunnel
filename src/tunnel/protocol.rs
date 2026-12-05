@@ -1,6 +1,8 @@
 //! Wire framing shared by forward, reverse, and control tunnels.
 
 use std::net::SocketAddr;
+use std::sync::OnceLock;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -8,20 +10,76 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use super::Tunnel;
 
 // Tunnel type, the first byte of every tunnel. 0x00-0x01 are client initiated
-// (forward), 0x02 is server initiated (reverse), 0x03 is the client initiated
-// control tunnel of a connection.
+// (forward), 0x02 is server initiated (reverse, multiplexed transports), 0x03
+// is the client initiated control tunnel of a connection, 0x04 is a client
+// initiated reverse data tunnel attaching to a pending server accept.
 pub(crate) const TYPE_UDP_FWD: u8 = 0x00;
 pub(crate) const TYPE_TCP_FWD: u8 = 0x01;
 pub(crate) const TYPE_TCP_REV: u8 = 0x02;
 pub(crate) const TYPE_CONTROL: u8 = 0x03;
+pub(crate) const TYPE_TCP_REV_ATTACH: u8 = 0x04;
 
 // Control messages, carried on a control tunnel after TYPE_CONTROL.
 pub(crate) const CTRL_REGISTER_REVERSE: u8 = 0x01;
-// Sent by the client after all registrations: no more control messages
-// follow, the server turns the control tunnel into the reverse holder.
+// Sent by the client after all registrations. On multiplexed transports the
+// server holds the control tunnel as the liveness signal; on standalone
+// transports (tlstcp) the control tunnel switches to keepalive + reverse-open
+// signaling.
 pub(crate) const CTRL_REGISTER_REVERSE_END: u8 = 0x02;
+pub(crate) const CTRL_OPEN_REVERSE: u8 = 0x03;
+pub(crate) const CTRL_OPEN_REJECT: u8 = 0x04;
 pub(crate) const CTRL_ACK: u8 = 0x10;
 pub(crate) const CTRL_ERR: u8 = 0x11;
+pub(crate) const CTRL_PING: u8 = 0x20;
+pub(crate) const CTRL_PONG: u8 = 0x21;
+
+pub(crate) const REVERSE_TOKEN_LEN: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct ReverseToken([u8; REVERSE_TOKEN_LEN]);
+
+impl ReverseToken {
+    pub(crate) fn random() -> std::io::Result<Self> {
+        let mut bytes = [0u8; REVERSE_TOKEN_LEN];
+        secure_random()
+            .fill(&mut bytes)
+            .map_err(|_| std::io::Error::other("failed to generate reverse token"))?;
+        Ok(Self(bytes))
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn from_bytes(bytes: [u8; REVERSE_TOKEN_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8; REVERSE_TOKEN_LEN] {
+        &self.0
+    }
+}
+
+fn secure_random() -> &'static dyn rustls::crypto::SecureRandom {
+    static RANDOM: OnceLock<&'static dyn rustls::crypto::SecureRandom> = OnceLock::new();
+    *RANDOM.get_or_init(|| rustls::crypto::ring::default_provider().secure_random)
+}
+
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ControlTimeouts {
+    pub ping_interval: Duration,
+    pub read_timeout: Duration,
+    pub io_timeout: Duration,
+    pub attach_timeout: Duration,
+}
+
+impl Default for ControlTimeouts {
+    fn default() -> Self {
+        Self {
+            ping_interval: Duration::from_secs(15),
+            read_timeout: Duration::from_secs(45),
+            io_timeout: Duration::from_secs(10),
+            attach_timeout: Duration::from_secs(10),
+        }
+    }
+}
 
 pub(crate) enum ControlReply {
     Ok(String),
@@ -35,11 +93,18 @@ where
 {
     pub(crate) async fn response(&mut self, local_addr: SocketAddr) -> std::io::Result<()> {
         let addr = local_addr.to_string();
-        self.write_str8(&addr).await
+        self.write_str8(&addr).await?;
+        self.flush().await
     }
 
     pub(crate) async fn write_str8(&mut self, s: &str) -> std::io::Result<()> {
-        self.write_u8(s.len() as u8).await?;
+        let len = u8::try_from(s.len()).map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "protocol string exceeds 255 bytes",
+            )
+        })?;
+        self.write_u8(len).await?;
         self.write_all(s.as_bytes()).await?;
         Ok(())
     }
@@ -54,14 +119,58 @@ where
         self.write_u8(CTRL_REGISTER_REVERSE).await?;
         self.write_str8(listen).await?;
         self.write_str8(target).await?;
-        Ok(())
+        self.flush().await
     }
 
-    // Signals the end of reverse proxy registration: no more control messages
-    // are sent, the server holds the control tunnel as the reverse holder.
+    // Signals the end of reverse proxy registration.
     pub(crate) async fn send_register_reverse_end(&mut self) -> std::io::Result<()> {
         self.write_u8(CTRL_REGISTER_REVERSE_END).await?;
-        Ok(())
+        self.flush().await
+    }
+
+    pub(crate) async fn send_control_ack(&mut self, bind: &str) -> std::io::Result<()> {
+        self.write_u8(CTRL_ACK).await?;
+        self.write_str8(bind).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_control_err(&mut self, reason: &str) -> std::io::Result<()> {
+        self.write_u8(CTRL_ERR).await?;
+        self.write_str8(truncate_str8(reason)).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_open_reverse(
+        &mut self,
+        token: ReverseToken,
+        target: &str,
+    ) -> std::io::Result<()> {
+        self.write_u8(CTRL_OPEN_REVERSE).await?;
+        self.write_all(token.as_bytes()).await?;
+        self.write_str8(target).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_open_reject(&mut self, token: ReverseToken) -> std::io::Result<()> {
+        self.write_u8(CTRL_OPEN_REJECT).await?;
+        self.write_all(token.as_bytes()).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_ping(&mut self) -> std::io::Result<()> {
+        self.write_u8(CTRL_PING).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_pong(&mut self) -> std::io::Result<()> {
+        self.write_u8(CTRL_PONG).await?;
+        self.flush().await
+    }
+
+    pub(crate) async fn send_reverse_attach(&mut self, token: ReverseToken) -> std::io::Result<()> {
+        self.write_u8(TYPE_TCP_REV_ATTACH).await?;
+        self.write_all(token.as_bytes()).await?;
+        self.flush().await
     }
 }
 
@@ -80,6 +189,12 @@ where
             .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid string"))
     }
 
+    pub(crate) async fn read_reverse_token(&mut self) -> std::io::Result<ReverseToken> {
+        let mut bytes = [0u8; REVERSE_TOKEN_LEN];
+        self.read_exact(&mut bytes).await?;
+        Ok(ReverseToken(bytes))
+    }
+
     // Reads the server's reply to a control message.
     pub(crate) async fn read_control_reply(&mut self) -> std::io::Result<ControlReply> {
         match self.read_u8().await? {
@@ -91,6 +206,17 @@ where
             )),
         }
     }
+}
+
+fn truncate_str8(s: &str) -> &str {
+    if s.len() <= u8::MAX as usize {
+        return s;
+    }
+    let mut end = u8::MAX as usize;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
 #[async_trait]
@@ -156,5 +282,32 @@ where
         }
     } else {
         Err(std::io::Error::other("invalid addr"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_token_random_is_distinct() {
+        let a = ReverseToken::random().unwrap();
+        let b = ReverseToken::random().unwrap();
+        assert_ne!(a, b);
+    }
+
+    #[test]
+    fn truncate_str8_respects_utf8_boundaries() {
+        assert_eq!(truncate_str8("short"), "short");
+
+        let ascii = "a".repeat(300);
+        assert_eq!(truncate_str8(&ascii).len(), 255);
+
+        // Each '中' is 3 bytes; 255 is divisible by 3 -> 85 chars.
+        // Offset by 1 ASCII byte -> 254 bytes (1 + 84 * 3 = 253).
+        let utf8 = format!("x{}", "中".repeat(100));
+        let truncated = truncate_str8(&utf8);
+        assert_eq!(truncated.len(), 253);
+        assert!(truncated.is_char_boundary(truncated.len()));
     }
 }

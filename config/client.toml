@@ -8,7 +8,7 @@ private_key = "private_key.pem"
 # tlstcp or quic or s2n-quic
 tunnel_type = "tlstcp"
 
-# quic and s2n-quic
+# tlstcp, quic, or s2n-quic
 # reverse proxy: server listens on `listen`, each connection is forwarded
 # through the tunnel to the client-side `target`. Multiple entries supported.
 # reverse_proxy = [

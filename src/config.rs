@@ -254,7 +254,7 @@ mod tests {
     }
 
     #[test]
-    fn tls_tcp_ignores_quic_and_reverse_proxy_config() {
+    fn tls_tcp_ignores_quic_config_and_allows_reverse_proxy() {
         let config = ClientConfig {
             socks5_listen: "127.0.0.1:1080".parse().unwrap(),
             http_listen: "127.0.0.1:8080".parse().unwrap(),
