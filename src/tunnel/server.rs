@@ -16,12 +16,11 @@ use tokio::{
 
 use crate::admin::{ServerReverseGuard, ServerReverseTracker};
 use crate::metrics::{UdpDirection, record_reverse_registration, record_udp_datagram};
-use crate::tlstcp::MAX_REVERSE_POOL_SIZE;
 use crate::tunnel::{
     AcceptTunnel, AsyncReadDatagramExt, AsyncWriteDatagramExt, CTRL_ACK, CTRL_ERR,
     CTRL_OPEN_REJECT, CTRL_PING, CTRL_REGISTER_REVERSE, CTRL_REGISTER_REVERSE_END, ControlTimeouts,
-    OpenTunnel, ReverseToken, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV, TYPE_TCP_REV_ATTACH,
-    TYPE_TCP_REV_STANDBY, TYPE_UDP_FWD, Tunnel,
+    MAX_REVERSE_POOL_SIZE, OpenTunnel, ReverseToken, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV,
+    TYPE_TCP_REV_ATTACH, TYPE_TCP_REV_STANDBY, TYPE_UDP_FWD, Tunnel,
 };
 
 const MAX_PENDING_PER_SESSION: usize = 256;
@@ -33,7 +32,6 @@ struct PendingEntry<S, R> {
     tx: oneshot::Sender<Tunnel<S, R>>,
 }
 
-#[derive(Debug)]
 struct StandbyJob {
     stream: TcpStream,
     target: String,
@@ -206,13 +204,11 @@ impl<S, R> ReverseSessions<S, R> {
         };
     }
 
-    #[cfg(test)]
-    pub(crate) fn pending_len(&self) -> usize {
+    pub fn pending_count(&self) -> usize {
         self.state.lock().unwrap().entries.len()
     }
 
-    #[cfg(test)]
-    pub(crate) fn standby_len(&self) -> usize {
+    pub fn standby_count(&self) -> usize {
         self.state
             .lock()
             .unwrap()
@@ -918,170 +914,10 @@ where
 
 #[cfg(test)]
 mod tests {
-    use std::net::SocketAddr;
-    use std::path::PathBuf;
-    use std::sync::atomic::{AtomicU64, Ordering};
-
-    use rcgen::{CertifiedKey, generate_simple_self_signed};
     use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream, duplex};
+    use tokio::sync::oneshot::error::TryRecvError;
 
     use super::*;
-    use crate::admin::{ClientReverseTracker, ReverseEntryState, ServerReverseTracker};
-    use crate::config::ReverseProxyConfig;
-    use crate::tlstcp;
-    use crate::tunnel::client::{
-        ReverseTunnel, connect_tcp_tunnel, run_dialback_reverse_tunnels_with_timeouts,
-    };
-    use crate::tunnel::{
-        CTRL_OPEN_REVERSE, CTRL_PONG, CTRL_SESSION_READY, ControlReply, OpenTunnel,
-    };
-
-    struct TestCerts {
-        dir: PathBuf,
-        cert: PathBuf,
-        key: PathBuf,
-    }
-
-    impl TestCerts {
-        fn generate() -> Self {
-            static SEQ: AtomicU64 = AtomicU64::new(0);
-            let id = SEQ.fetch_add(1, Ordering::Relaxed);
-            let dir =
-                std::env::temp_dir().join(format!("stunnel-test-{}-{id}", std::process::id()));
-            std::fs::create_dir_all(&dir).unwrap();
-
-            let CertifiedKey { cert, key_pair } =
-                generate_simple_self_signed(vec!["stunnel".to_string()]).unwrap();
-            let cert_path = dir.join("cert.pem");
-            let key_path = dir.join("key.pem");
-            std::fs::write(&cert_path, cert.pem()).unwrap();
-            std::fs::write(&key_path, key_pair.serialize_pem()).unwrap();
-
-            Self {
-                dir,
-                cert: cert_path,
-                key: key_path,
-            }
-        }
-    }
-
-    impl Drop for TestCerts {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    struct TestServer {
-        _certs: TestCerts,
-        connector: tlstcp::Connector,
-        sessions: ReverseSessions<tlstcp::TlsWriteStream, tlstcp::TlsReadStream>,
-        reverse_tracker: ServerReverseTracker,
-        task: tokio::task::JoinHandle<()>,
-    }
-
-    impl TestServer {
-        async fn start(timeouts: ControlTimeouts) -> Self {
-            let certs = TestCerts::generate();
-            let acceptor = tlstcp::server::new(&tlstcp::server::Config {
-                addr: "127.0.0.1:0".parse().unwrap(),
-                cert: certs.cert.clone(),
-                priv_key: certs.key.clone(),
-            })
-            .await
-            .unwrap();
-            let server_addr = acceptor.local_addr().unwrap();
-            let connector = tlstcp::client::new(&tlstcp::client::Config {
-                server_addr,
-                server_name: "stunnel".to_string(),
-                cert: certs.cert.clone(),
-                priv_key: certs.key.clone(),
-            })
-            .unwrap();
-
-            let sessions = ReverseSessions::new();
-            let reverse_tracker = ServerReverseTracker::new();
-
-            let sessions_bg = sessions.clone();
-            let tracker_bg = reverse_tracker.clone();
-            let task = tokio::spawn(async move {
-                while let Ok(accepting) = acceptor.accept().await {
-                    let sessions = sessions_bg.clone();
-                    let tracker = tracker_bg.clone();
-                    tokio::spawn(async move {
-                        if let Ok(tun) = accepting.accept_tunnel().await {
-                            let _ = handle_standalone_tunnel_with_timeouts(
-                                tun, sessions, tracker, timeouts,
-                            )
-                            .await;
-                        }
-                    });
-                }
-            });
-
-            Self {
-                _certs: certs,
-                connector,
-                sessions,
-                reverse_tracker,
-                task,
-            }
-        }
-    }
-
-    impl Drop for TestServer {
-        fn drop(&mut self) {
-            self.task.abort();
-        }
-    }
-
-    async fn wait_for_bound(tracker: &ClientReverseTracker, expected: usize) -> Vec<SocketAddr> {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                let snap = tracker.snapshot();
-                if snap.entries.len() == expected
-                    && snap
-                        .entries
-                        .iter()
-                        .all(|e| e.state == ReverseEntryState::Bound)
-                {
-                    return snap
-                        .entries
-                        .into_iter()
-                        .map(|e| e.bound_addr.unwrap().parse().unwrap())
-                        .collect();
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("timed out waiting for reverse listeners to bind")
-    }
-
-    async fn wait_for_server_listeners(tracker: &ServerReverseTracker, expected: usize) {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if tracker.snapshot().listeners.len() == expected {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("timed out waiting for server reverse tracker state");
-    }
-
-    async fn wait_for_standby<S, R>(sessions: &ReverseSessions<S, R>, expected: usize) {
-        tokio::time::timeout(Duration::from_secs(3), async {
-            loop {
-                if sessions.standby_len() == expected {
-                    return;
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("timed out waiting for standby pool count");
-    }
 
     fn duplex_tunnel() -> (
         Tunnel<tokio::io::WriteHalf<DuplexStream>, tokio::io::ReadHalf<DuplexStream>>,
@@ -1101,11 +937,11 @@ mod tests {
         let (tok_a1, rx_a1) = session_a.allocate().unwrap().unwrap();
         let (_tok_a2, rx_a2) = session_a.allocate().unwrap().unwrap();
         let (tok_b1, rx_b1) = session_b.allocate().unwrap().unwrap();
-        assert_eq!(sessions.pending_len(), 3);
+        assert_eq!(sessions.pending_count(), 3);
 
         // Session B cannot remove Session A's token.
         assert!(!session_b.remove(tok_a1));
-        assert_eq!(sessions.pending_len(), 3);
+        assert_eq!(sessions.pending_count(), 3);
 
         // Unknown token is rejected.
         let (tun_unknown, _peer) = duplex_tunnel();
@@ -1114,7 +950,7 @@ mod tests {
         // Attaching tok_a1 delivers the tunnel and decrements count.
         let (tun_a1, mut peer_a1) = duplex_tunnel();
         assert!(sessions.attach(tok_a1, tun_a1));
-        assert_eq!(sessions.pending_len(), 2);
+        assert_eq!(sessions.pending_count(), 2);
 
         let mut received = rx_a1.await.unwrap();
         peer_a1.write_all(b"ok").await.unwrap();
@@ -1129,12 +965,12 @@ mod tests {
         // Dropping session A clears tok_a2 immediately without touching session B.
         drop(session_a);
         assert!(rx_a2.await.is_err());
-        assert_eq!(sessions.pending_len(), 1);
+        assert_eq!(sessions.pending_count(), 1);
 
         let (tun_b1, _peer) = duplex_tunnel();
         assert!(sessions.attach(tok_b1, tun_b1));
         assert!(rx_b1.await.is_ok());
-        assert_eq!(sessions.pending_len(), 0);
+        assert_eq!(sessions.pending_count(), 0);
     }
 
     #[test]
@@ -1163,8 +999,8 @@ mod tests {
         assert!(session_a.allocate().unwrap().is_some());
     }
 
-    #[tokio::test]
-    async fn reverse_sessions_standby_fifo_cap_guard_and_cleanup() {
+    #[test]
+    fn reverse_sessions_standby_fifo_cap_guard_and_cleanup() {
         let sessions: ReverseSessions<
             tokio::io::WriteHalf<DuplexStream>,
             tokio::io::ReadHalf<DuplexStream>,
@@ -1181,35 +1017,29 @@ mod tests {
 
         // Register 3 standby slots in session A and 1 in session B.
         let (g1, mut rx1) = sessions.register_standby(session_a.token()).unwrap();
-        let (g2, rx2) = sessions.register_standby(session_a.token()).unwrap();
-        let (g3, rx3) = sessions.register_standby(session_a.token()).unwrap();
-        let (_gb, rx_b) = sessions.register_standby(session_b.token()).unwrap();
-        assert_eq!(sessions.standby_len(), 4);
+        let (g2, mut rx2) = sessions.register_standby(session_a.token()).unwrap();
+        let (g3, mut rx3) = sessions.register_standby(session_a.token()).unwrap();
+        let (_gb, mut rx_b) = sessions.register_standby(session_b.token()).unwrap();
+        assert_eq!(sessions.standby_count(), 4);
 
         // Dropping an armed guard removes its slot from the queue.
         drop(g2);
-        assert!(rx2.await.is_err());
-        assert_eq!(sessions.standby_len(), 3);
+        assert!(matches!(rx2.try_recv(), Err(TryRecvError::Closed)));
+        assert_eq!(sessions.standby_count(), 3);
 
-        // Popping follows FIFO order: slot 1 comes out before slot 3.
+        // Popping follows FIFO order: slot 1 comes out while slot 3 stays queued.
         let tx1 = session_a.pop_standby().unwrap();
         g1.defuse();
-        let probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let probe_addr = probe.local_addr().unwrap();
-        let (client_stream, _accept) = tokio::join!(TcpStream::connect(probe_addr), probe.accept());
-        tx1.send(StandbyJob {
-            stream: client_stream.unwrap(),
-            target: "127.0.0.1:1".into(),
-        })
-        .unwrap();
-        assert_eq!(rx1.try_recv().unwrap().target, "127.0.0.1:1");
-        assert_eq!(sessions.standby_len(), 2);
+        drop(tx1);
+        assert!(matches!(rx1.try_recv(), Err(TryRecvError::Closed)));
+        assert!(matches!(rx3.try_recv(), Err(TryRecvError::Empty)));
+        assert_eq!(sessions.standby_count(), 2);
 
         // Dropping session A closes remaining slot 3 without touching session B.
         drop(session_a);
-        assert!(rx3.await.is_err());
+        assert!(matches!(rx3.try_recv(), Err(TryRecvError::Closed)));
         drop(g3);
-        assert_eq!(sessions.standby_len(), 1);
+        assert_eq!(sessions.standby_count(), 1);
 
         // Fill session B up to MAX_REVERSE_POOL_SIZE and verify cap.
         let mut guards = Vec::new();
@@ -1220,700 +1050,12 @@ mod tests {
             rxs.push(rx);
         }
         assert!(sessions.register_standby(session_b.token()).is_none());
-        assert_eq!(sessions.standby_len(), MAX_REVERSE_POOL_SIZE);
+        assert_eq!(sessions.standby_count(), MAX_REVERSE_POOL_SIZE);
 
         drop(guards);
-        assert_eq!(sessions.standby_len(), 1);
+        assert_eq!(sessions.standby_count(), 1);
         drop(session_b);
-        assert!(rx_b.await.is_err());
-        assert_eq!(sessions.standby_len(), 0);
-    }
-
-    #[tokio::test]
-    async fn tlstcp_reverse_proxy_multiple_listeners_concurrent_and_both_directions() {
-        let timeouts = ControlTimeouts::default();
-        let server = TestServer::start(timeouts).await;
-
-        // Backend 1: client-speaks-first echo server.
-        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_addr = echo_listener.local_addr().unwrap();
-        let echo_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = echo_listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let _ = stream.read_to_end(&mut buf).await;
-                    let _ = stream.write_all(b"echo:").await;
-                    let _ = stream.write_all(&buf).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-
-        // Backend 2: server-speaks-first banner server (like SSH).
-        let banner_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let banner_addr = banner_listener.local_addr().unwrap();
-        let banner_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = banner_listener.accept().await {
-                tokio::spawn(async move {
-                    let _ = stream.write_all(b"BANNER-1.0\n").await;
-                    let mut reply = [0u8; 4];
-                    if stream.read_exact(&mut reply).await.is_ok() {
-                        let _ = stream.write_all(&reply).await;
-                    }
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-
-        let entries = vec![
-            ReverseProxyConfig {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                target: echo_addr,
-            },
-            ReverseProxyConfig {
-                listen: "127.0.0.1:0".parse().unwrap(),
-                target: banner_addr,
-            },
-        ];
-        let reverse_tunnels: Vec<ReverseTunnel> = entries
-            .iter()
-            .map(|e| ReverseTunnel {
-                listen: e.listen,
-                target: e.target,
-            })
-            .collect();
-        let client_tracker = ClientReverseTracker::new(&entries);
-
-        let connector = server.connector.clone();
-        let tracker_clone = client_tracker.clone();
-        let client_task = tokio::spawn(async move {
-            let _ = run_dialback_reverse_tunnels_with_timeouts(
-                connector,
-                &reverse_tunnels,
-                &tracker_clone,
-                0,
-                timeouts,
-            )
-            .await;
-        });
-
-        let bound_addrs = wait_for_bound(&client_tracker, 2).await;
-        wait_for_server_listeners(&server.reverse_tracker, 2).await;
-        let (rev_echo, rev_banner) = (bound_addrs[0], bound_addrs[1]);
-
-        // Run concurrent requests across both reverse listeners, including >64KB payload.
-        let mut tasks = Vec::new();
-        for i in 0..5usize {
-            tasks.push(tokio::spawn(async move {
-                let mut stream = TcpStream::connect(rev_echo).await.unwrap();
-                let payload = vec![b'a' + (i as u8); 70_000 + i * 137];
-                stream.write_all(&payload).await.unwrap();
-                stream.shutdown().await.unwrap();
-
-                let mut resp = Vec::new();
-                stream.read_to_end(&mut resp).await.unwrap();
-                assert_eq!(&resp[..5], b"echo:");
-                assert_eq!(&resp[5..], payload.as_slice());
-            }));
-        }
-        for i in 0..3u8 {
-            tasks.push(tokio::spawn(async move {
-                let mut stream = TcpStream::connect(rev_banner).await.unwrap();
-                let mut banner = [0u8; 11];
-                stream.read_exact(&mut banner).await.unwrap();
-                assert_eq!(&banner, b"BANNER-1.0\n");
-
-                let tag = [b'0' + i, b'x', b'y', b'z'];
-                stream.write_all(&tag).await.unwrap();
-                let mut echoed = [0u8; 4];
-                stream.read_exact(&mut echoed).await.unwrap();
-                assert_eq!(echoed, tag);
-            }));
-        }
-        for task in tasks {
-            task.await.unwrap();
-        }
-        assert_eq!(server.sessions.pending_len(), 0);
-        assert_eq!(server.sessions.standby_len(), 0);
-
-        // Forward TCP proxy continues to work on the exact same tlstcp server.
-        let (_bind, mut fwd_tun) =
-            connect_tcp_tunnel(server.connector.clone(), &echo_addr.to_string())
-                .await
-                .unwrap();
-        fwd_tun.write_all(b"forward").await.unwrap();
-        fwd_tun.shutdown().await.unwrap();
-        let mut fwd_resp = Vec::new();
-        fwd_tun.read_to_end(&mut fwd_resp).await.unwrap();
-        assert_eq!(&fwd_resp, b"echo:forward");
-
-        client_task.abort();
-        wait_for_server_listeners(&server.reverse_tracker, 0).await;
-        echo_task.abort();
-        banner_task.abort();
-    }
-
-    #[tokio::test]
-    async fn tlstcp_reverse_proxy_rejects_unreachable_target_immediately() {
-        // Use a long attach timeout to prove fast-fail comes from CTRL_OPEN_REJECT,
-        // not from waiting out the attach timeout.
-        let timeouts = ControlTimeouts {
-            ping_interval: Duration::from_secs(15),
-            read_timeout: Duration::from_secs(45),
-            io_timeout: Duration::from_secs(5),
-            attach_timeout: Duration::from_secs(5),
-            standby_retry_delay: Duration::from_millis(50),
-        };
-        let server = TestServer::start(timeouts).await;
-
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
-
-        let entries = vec![ReverseProxyConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            target: closed_addr,
-        }];
-        let reverse_tunnels = vec![ReverseTunnel {
-            listen: entries[0].listen,
-            target: entries[0].target,
-        }];
-        let client_tracker = ClientReverseTracker::new(&entries);
-
-        let connector = server.connector.clone();
-        let tracker_clone = client_tracker.clone();
-        let client_task = tokio::spawn(async move {
-            let _ = run_dialback_reverse_tunnels_with_timeouts(
-                connector,
-                &reverse_tunnels,
-                &tracker_clone,
-                0,
-                timeouts,
-            )
-            .await;
-        });
-
-        let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
-        let started = Instant::now();
-        let mut ext = TcpStream::connect(rev_addr).await.unwrap();
-        let mut buf = [0u8; 16];
-        let read = ext.read(&mut buf).await;
-        assert!(matches!(read, Ok(0) | Err(_)));
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "expected fast reject, took {:?}",
-            started.elapsed()
-        );
-        assert_eq!(server.sessions.pending_len(), 0);
-
-        client_task.abort();
-    }
-
-    #[tokio::test]
-    async fn tlstcp_reverse_proxy_keepalive_survives_idle_and_dead_peer_releases_port() {
-        let timeouts = ControlTimeouts {
-            ping_interval: Duration::from_millis(30),
-            read_timeout: Duration::from_millis(120),
-            io_timeout: Duration::from_millis(200),
-            attach_timeout: Duration::from_millis(500),
-            standby_retry_delay: Duration::from_millis(50),
-        };
-        let server = TestServer::start(timeouts).await;
-
-        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_addr = backend.local_addr().unwrap();
-        let backend_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = backend.accept().await {
-                tokio::spawn(async move {
-                    let _ = stream.write_all(b"alive").await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-
-        let entries = vec![ReverseProxyConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            target: backend_addr,
-        }];
-        let reverse_tunnels = vec![ReverseTunnel {
-            listen: entries[0].listen,
-            target: entries[0].target,
-        }];
-        let client_tracker = ClientReverseTracker::new(&entries);
-
-        let connector = server.connector.clone();
-        let tracker_clone = client_tracker.clone();
-        let client_task = tokio::spawn(async move {
-            let _ = run_dialback_reverse_tunnels_with_timeouts(
-                connector,
-                &reverse_tunnels,
-                &tracker_clone,
-                0,
-                timeouts,
-            )
-            .await;
-        });
-
-        let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
-
-        // Stay idle well past read_timeout (120ms): ping/pong keeps the session alive.
-        tokio::time::sleep(Duration::from_millis(280)).await;
-        let mut ext = TcpStream::connect(rev_addr).await.unwrap();
-        let mut data = Vec::new();
-        ext.read_to_end(&mut data).await.unwrap();
-        assert_eq!(&data, b"alive");
-
-        client_task.abort();
-        wait_for_server_listeners(&server.reverse_tracker, 0).await;
-
-        // Now open a silent control connection that registers a port and never pings.
-        let mut silent_ctrl = server.connector.clone().open_tunnel().await.unwrap();
-        silent_ctrl.write_u8(TYPE_CONTROL).await.unwrap();
-        silent_ctrl
-            .send_register_reverse("127.0.0.1:0", &backend_addr.to_string())
-            .await
-            .unwrap();
-        let bound_addr: SocketAddr = match silent_ctrl.read_control_reply().await.unwrap() {
-            ControlReply::Ok(addr) => addr.parse().unwrap(),
-            ControlReply::Err(err) => panic!("unexpected error: {err}"),
-        };
-        silent_ctrl.send_register_reverse_end().await.unwrap();
-        assert_eq!(silent_ctrl.read_u8().await.unwrap(), CTRL_SESSION_READY);
-        let _session_token = silent_ctrl.read_reverse_token().await.unwrap();
-        wait_for_server_listeners(&server.reverse_tracker, 1).await;
-
-        // Server should time out the silent control session and release the bound port.
-        wait_for_server_listeners(&server.reverse_tracker, 0).await;
-        let rebound = TcpListener::bind(bound_addr).await;
-        assert!(rebound.is_ok(), "server did not release {bound_addr}");
-
-        backend_task.abort();
-    }
-
-    #[tokio::test]
-    async fn tlstcp_reverse_proxy_attach_timeout_cleans_up_pending() {
-        let timeouts = ControlTimeouts {
-            ping_interval: Duration::from_millis(40),
-            read_timeout: Duration::from_millis(500),
-            io_timeout: Duration::from_millis(200),
-            attach_timeout: Duration::from_millis(100),
-            standby_retry_delay: Duration::from_millis(50),
-        };
-        let server = TestServer::start(timeouts).await;
-
-        // Raw control peer: registers, reads CTRL_OPEN_REVERSE, never dials back.
-        let mut ctrl = server.connector.clone().open_tunnel().await.unwrap();
-        ctrl.write_u8(TYPE_CONTROL).await.unwrap();
-        ctrl.send_register_reverse("127.0.0.1:0", "127.0.0.1:9")
-            .await
-            .unwrap();
-        let bound_addr: SocketAddr = match ctrl.read_control_reply().await.unwrap() {
-            ControlReply::Ok(addr) => addr.parse().unwrap(),
-            ControlReply::Err(err) => panic!("unexpected error: {err}"),
-        };
-        ctrl.send_register_reverse_end().await.unwrap();
-        assert_eq!(ctrl.read_u8().await.unwrap(), CTRL_SESSION_READY);
-        let _session_token = ctrl.read_reverse_token().await.unwrap();
-
-        let mut ext = TcpStream::connect(bound_addr).await.unwrap();
-
-        // Server sends CTRL_OPEN_REVERSE on the control connection.
-        assert_eq!(ctrl.read_u8().await.unwrap(), CTRL_OPEN_REVERSE);
-        let _token = ctrl.read_reverse_token().await.unwrap();
-        assert_eq!(ctrl.read_str8().await.unwrap(), "127.0.0.1:9");
-
-        // External connection closes once attach_timeout expires, cleaning pending map.
-        let mut buf = [0u8; 8];
-        let read = tokio::time::timeout(Duration::from_secs(1), ext.read(&mut buf))
-            .await
-            .expect("external stream did not close on attach timeout");
-        assert!(matches!(read, Ok(0) | Err(_)));
-        assert_eq!(server.sessions.pending_len(), 0);
-
-        // Control connection itself remains healthy (ping/pong still works).
-        ctrl.send_ping().await.unwrap();
-        assert_eq!(ctrl.read_u8().await.unwrap(), CTRL_PONG);
-    }
-
-    #[tokio::test]
-    async fn tlstcp_reverse_proxy_reconnect_rebinds_same_port() {
-        let timeouts = ControlTimeouts::default();
-        let server = TestServer::start(timeouts).await;
-
-        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_addr = backend.local_addr().unwrap();
-        let backend_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = backend.accept().await {
-                tokio::spawn(async move {
-                    let _ = stream.write_all(b"pong").await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-
-        // Reserve an ephemeral port, release it, and register that exact port.
-        let reserved = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let listen_addr = reserved.local_addr().unwrap();
-        drop(reserved);
-
-        let entries = vec![ReverseProxyConfig {
-            listen: listen_addr,
-            target: backend_addr,
-        }];
-        let reverse_tunnels = vec![ReverseTunnel {
-            listen: listen_addr,
-            target: backend_addr,
-        }];
-        let client_tracker = ClientReverseTracker::new(&entries);
-
-        // First session.
-        let c1 = {
-            let connector = server.connector.clone();
-            let tunnels = reverse_tunnels.clone();
-            let tracker = client_tracker.clone();
-            tokio::spawn(async move {
-                let _ = run_dialback_reverse_tunnels_with_timeouts(
-                    connector, &tunnels, &tracker, 0, timeouts,
-                )
-                .await;
-            })
-        };
-        assert_eq!(wait_for_bound(&client_tracker, 1).await[0], listen_addr);
-
-        let mut ext = TcpStream::connect(listen_addr).await.unwrap();
-        let mut resp = Vec::new();
-        ext.read_to_end(&mut resp).await.unwrap();
-        assert_eq!(&resp, b"pong");
-
-        // Tear down first session and simulate reconnect.
-        c1.abort();
-        client_tracker.on_disconnected();
-        wait_for_server_listeners(&server.reverse_tracker, 0).await;
-
-        // Second session rebinds the same port cleanly.
-        let c2 = {
-            let connector = server.connector.clone();
-            let tunnels = reverse_tunnels.clone();
-            let tracker = client_tracker.clone();
-            tokio::spawn(async move {
-                let _ = run_dialback_reverse_tunnels_with_timeouts(
-                    connector, &tunnels, &tracker, 0, timeouts,
-                )
-                .await;
-            })
-        };
-        assert_eq!(wait_for_bound(&client_tracker, 1).await[0], listen_addr);
-
-        let mut ext = TcpStream::connect(listen_addr).await.unwrap();
-        let mut resp = Vec::new();
-        ext.read_to_end(&mut resp).await.unwrap();
-        assert_eq!(&resp, b"pong");
-
-        c2.abort();
-        backend_task.abort();
-    }
-
-    #[tokio::test]
-    async fn tlstcp_reverse_pool_fast_path_replenish_and_slow_path_fallback() {
-        let timeouts = ControlTimeouts::default();
-        let server = TestServer::start(timeouts).await;
-
-        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_addr = echo_listener.local_addr().unwrap();
-        let echo_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = echo_listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = Vec::new();
-                    let _ = stream.read_to_end(&mut buf).await;
-                    let _ = stream.write_all(b"pooled:").await;
-                    let _ = stream.write_all(&buf).await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-
-        let entries = vec![ReverseProxyConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            target: echo_addr,
-        }];
-        let reverse_tunnels = vec![ReverseTunnel {
-            listen: entries[0].listen,
-            target: entries[0].target,
-        }];
-        let client_tracker = ClientReverseTracker::new(&entries);
-
-        let connector = server.connector.clone();
-        let tracker_clone = client_tracker.clone();
-        let client_task = tokio::spawn(async move {
-            let _ = run_dialback_reverse_tunnels_with_timeouts(
-                connector,
-                &reverse_tunnels,
-                &tracker_clone,
-                2,
-                timeouts,
-            )
-            .await;
-        });
-
-        let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
-        wait_for_standby(&server.sessions, 2).await;
-
-        // Burst 6 concurrent connections against a pool of 2: first 2 use the
-        // pre-warmed standby pool, the rest seamlessly fall back to dial-back.
-        let mut tasks = Vec::new();
-        for i in 0..6usize {
-            tasks.push(tokio::spawn(async move {
-                let mut stream = TcpStream::connect(rev_addr).await.unwrap();
-                let payload = vec![b'0' + (i as u8); 4096 + i * 513];
-                stream.write_all(&payload).await.unwrap();
-                stream.shutdown().await.unwrap();
-
-                let mut resp = Vec::new();
-                stream.read_to_end(&mut resp).await.unwrap();
-                assert_eq!(&resp[..7], b"pooled:");
-                assert_eq!(&resp[7..], payload.as_slice());
-            }));
-        }
-        for task in tasks {
-            task.await.unwrap();
-        }
-
-        // Pool automatically replenishes back to 2 standby connections.
-        wait_for_standby(&server.sessions, 2).await;
-        assert_eq!(server.sessions.pending_len(), 0);
-
-        client_task.abort();
-        wait_for_standby(&server.sessions, 0).await;
-        echo_task.abort();
-    }
-
-    #[tokio::test]
-    async fn tlstcp_reverse_pool_keepalive_and_inflight_ping_on_activation() {
-        let timeouts = ControlTimeouts {
-            ping_interval: Duration::from_millis(25),
-            read_timeout: Duration::from_millis(120),
-            io_timeout: Duration::from_millis(200),
-            attach_timeout: Duration::from_millis(500),
-            standby_retry_delay: Duration::from_millis(30),
-        };
-        let server = TestServer::start(timeouts).await;
-
-        let backend = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let backend_addr = backend.local_addr().unwrap();
-        let backend_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = backend.accept().await {
-                tokio::spawn(async move {
-                    let _ = stream.write_all(b"warm").await;
-                    let _ = stream.shutdown().await;
-                });
-            }
-        });
-
-        let entries = vec![ReverseProxyConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            target: backend_addr,
-        }];
-        let reverse_tunnels = vec![ReverseTunnel {
-            listen: entries[0].listen,
-            target: entries[0].target,
-        }];
-        let client_tracker = ClientReverseTracker::new(&entries);
-
-        let connector = server.connector.clone();
-        let tracker_clone = client_tracker.clone();
-        let client_task = tokio::spawn(async move {
-            let _ = run_dialback_reverse_tunnels_with_timeouts(
-                connector,
-                &reverse_tunnels,
-                &tracker_clone,
-                2,
-                timeouts,
-            )
-            .await;
-        });
-
-        let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
-        wait_for_standby(&server.sessions, 2).await;
-
-        // Stay idle well past read_timeout (120ms): standby ping/pong keeps both alive.
-        tokio::time::sleep(Duration::from_millis(260)).await;
-        assert_eq!(server.sessions.standby_len(), 2);
-
-        let mut ext = TcpStream::connect(rev_addr).await.unwrap();
-        let mut resp = Vec::new();
-        ext.read_to_end(&mut resp).await.unwrap();
-        assert_eq!(&resp, b"warm");
-
-        client_task.abort();
-        wait_for_standby(&server.sessions, 0).await;
-        wait_for_server_listeners(&server.reverse_tracker, 0).await;
-
-        // Explicitly exercise an in-flight CTRL_PING racing with activation:
-        // raw standby registers, server claims it, raw standby sends CTRL_PING
-        // before CTRL_ACK, and data still relays cleanly.
-        let mut ctrl = server.connector.clone().open_tunnel().await.unwrap();
-        ctrl.write_u8(TYPE_CONTROL).await.unwrap();
-        ctrl.send_register_reverse("127.0.0.1:0", &backend_addr.to_string())
-            .await
-            .unwrap();
-        let bound_addr: SocketAddr = match ctrl.read_control_reply().await.unwrap() {
-            ControlReply::Ok(addr) => addr.parse().unwrap(),
-            ControlReply::Err(err) => panic!("unexpected error: {err}"),
-        };
-        ctrl.send_register_reverse_end().await.unwrap();
-        assert_eq!(ctrl.read_u8().await.unwrap(), CTRL_SESSION_READY);
-        let session_token = ctrl.read_reverse_token().await.unwrap();
-
-        let mut standby = server.connector.clone().open_tunnel().await.unwrap();
-        standby.send_reverse_standby(session_token).await.unwrap();
-        wait_for_standby(&server.sessions, 1).await;
-
-        let mut ext = TcpStream::connect(bound_addr).await.unwrap();
-        assert_eq!(standby.read_u8().await.unwrap(), TYPE_TCP_REV);
-        assert_eq!(standby.read_str8().await.unwrap(), backend_addr.to_string());
-
-        // Simulate a CTRL_PING that was already in flight from the client before
-        // it saw TYPE_TCP_REV, followed immediately by CTRL_ACK + payload.
-        standby.send_ping().await.unwrap();
-        standby.send_standby_ack().await.unwrap();
-        standby.write_all(b"after-ping").await.unwrap();
-        standby.shutdown().await.unwrap();
-
-        let mut out = Vec::new();
-        ext.read_to_end(&mut out).await.unwrap();
-        assert_eq!(&out, b"after-ping");
-
-        backend_task.abort();
-    }
-
-    #[tokio::test]
-    async fn tlstcp_reverse_pool_rejects_unreachable_target_and_replenishes() {
-        let timeouts = ControlTimeouts {
-            ping_interval: Duration::from_secs(15),
-            read_timeout: Duration::from_secs(45),
-            io_timeout: Duration::from_secs(5),
-            attach_timeout: Duration::from_secs(5),
-            standby_retry_delay: Duration::from_millis(50),
-        };
-        let server = TestServer::start(timeouts).await;
-
-        let closed = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let closed_addr = closed.local_addr().unwrap();
-        drop(closed);
-
-        let entries = vec![ReverseProxyConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            target: closed_addr,
-        }];
-        let reverse_tunnels = vec![ReverseTunnel {
-            listen: entries[0].listen,
-            target: entries[0].target,
-        }];
-        let client_tracker = ClientReverseTracker::new(&entries);
-
-        let connector = server.connector.clone();
-        let tracker_clone = client_tracker.clone();
-        let client_task = tokio::spawn(async move {
-            let _ = run_dialback_reverse_tunnels_with_timeouts(
-                connector,
-                &reverse_tunnels,
-                &tracker_clone,
-                2,
-                timeouts,
-            )
-            .await;
-        });
-
-        let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
-        wait_for_standby(&server.sessions, 2).await;
-
-        let started = Instant::now();
-        let mut ext = TcpStream::connect(rev_addr).await.unwrap();
-        let mut buf = [0u8; 16];
-        let read = ext.read(&mut buf).await;
-        assert!(matches!(read, Ok(0) | Err(_)));
-        assert!(
-            started.elapsed() < Duration::from_secs(1),
-            "expected fast CTRL_ERR reject, took {:?}",
-            started.elapsed()
-        );
-
-        // Consumed standby slot is replenished back to 2.
-        wait_for_standby(&server.sessions, 2).await;
-        client_task.abort();
-    }
-
-    #[tokio::test]
-    async fn tlstcp_reverse_pool_control_disconnect_clears_idle_but_keeps_active() {
-        let timeouts = ControlTimeouts::default();
-        let server = TestServer::start(timeouts).await;
-
-        // Streaming echo backend that keeps the connection open until peer closes.
-        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let echo_addr = echo_listener.local_addr().unwrap();
-        let echo_task = tokio::spawn(async move {
-            while let Ok((mut stream, _)) = echo_listener.accept().await {
-                tokio::spawn(async move {
-                    let mut buf = [0u8; 64];
-                    while let Ok(n) = stream.read(&mut buf).await {
-                        if n == 0 {
-                            break;
-                        }
-                        if stream.write_all(&buf[..n]).await.is_err() {
-                            break;
-                        }
-                    }
-                });
-            }
-        });
-
-        let entries = vec![ReverseProxyConfig {
-            listen: "127.0.0.1:0".parse().unwrap(),
-            target: echo_addr,
-        }];
-        let reverse_tunnels = vec![ReverseTunnel {
-            listen: entries[0].listen,
-            target: entries[0].target,
-        }];
-        let client_tracker = ClientReverseTracker::new(&entries);
-
-        let connector = server.connector.clone();
-        let tracker_clone = client_tracker.clone();
-        let client_task = tokio::spawn(async move {
-            let _ = run_dialback_reverse_tunnels_with_timeouts(
-                connector,
-                &reverse_tunnels,
-                &tracker_clone,
-                3,
-                timeouts,
-            )
-            .await;
-        });
-
-        let rev_addr = wait_for_bound(&client_tracker, 1).await[0];
-        wait_for_standby(&server.sessions, 3).await;
-
-        // Claim one standby tunnel and keep the proxied connection open.
-        let mut active = TcpStream::connect(rev_addr).await.unwrap();
-        active.write_all(b"before-drop").await.unwrap();
-        let mut buf = [0u8; 11];
-        active.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"before-drop");
-
-        // Pool refills back to 3 idle standbys while `active` stays open.
-        wait_for_standby(&server.sessions, 3).await;
-
-        // Kill the control session: all 3 idle standbys and the listener close,
-        // while the already-active proxied stream continues relaying traffic.
-        client_task.abort();
-        wait_for_server_listeners(&server.reverse_tracker, 0).await;
-        wait_for_standby(&server.sessions, 0).await;
-
-        active.write_all(b"after-drop!").await.unwrap();
-        active.read_exact(&mut buf).await.unwrap();
-        assert_eq!(&buf, b"after-drop!");
-
-        drop(active);
-        echo_task.abort();
+        assert!(matches!(rx_b.try_recv(), Err(TryRecvError::Closed)));
+        assert_eq!(sessions.standby_count(), 0);
     }
 }

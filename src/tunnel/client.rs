@@ -11,10 +11,10 @@ use tokio::time::{Instant, MissedTickBehavior};
 
 use crate::admin::ClientReverseTracker;
 use crate::metrics::record_reverse_registration;
-use crate::tlstcp::MAX_REVERSE_POOL_SIZE;
 use crate::tunnel::{
     AcceptTunnel, CTRL_OPEN_REVERSE, CTRL_PONG, CTRL_SESSION_READY, ControlReply, ControlTimeouts,
-    OpenTunnel, ReverseToken, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV, TYPE_UDP_FWD, Tunnel,
+    MAX_REVERSE_POOL_SIZE, OpenTunnel, ReverseToken, TYPE_CONTROL, TYPE_TCP_FWD, TYPE_TCP_REV,
+    TYPE_UDP_FWD, Tunnel,
 };
 
 const MAX_PENDING_REJECTS: usize = 64;

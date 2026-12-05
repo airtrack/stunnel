@@ -13,9 +13,6 @@ mod transport;
 pub use client::Connector;
 pub use server::Acceptor;
 
-/// Maximum pre-warmed standby reverse connections accepted per control session.
-pub const MAX_REVERSE_POOL_SIZE: usize = 64;
-
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TlsTcpConfig {

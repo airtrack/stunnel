@@ -8,7 +8,8 @@ use serde::{Deserialize, Deserializer, Serialize, de::DeserializeOwned};
 
 use crate::quic::{CongestionControl, QuicConfig};
 use crate::telemetry::OtelConfig;
-use crate::tlstcp::{MAX_REVERSE_POOL_SIZE, TlsTcpConfig};
+use crate::tlstcp::TlsTcpConfig;
+use crate::tunnel::MAX_REVERSE_POOL_SIZE;
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 pub enum TunnelType {
